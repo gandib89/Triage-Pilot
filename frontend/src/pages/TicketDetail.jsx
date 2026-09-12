@@ -21,6 +21,7 @@ function TicketDetail() {
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState(null)
     const [isClosing, setIsClosing] = useState(false)
+    const [isConfirmingClose, setIsConfirmingClose] = useState(false)
     const [isDeleting, setIsDeleting] = useState(false)
 
     useEffect(() => {
@@ -40,6 +41,7 @@ function TicketDetail() {
             setError(err.response?.data?.detail || err.message)
         } finally {
             setIsClosing(false)
+            setIsConfirmingClose(false)
         }
     }
 
@@ -103,16 +105,25 @@ function TicketDetail() {
                         <p className="text-sm text-ink-dim">{dayjs(ticket.created_at).format('MMM D, YYYY · h:mm A')}</p>
                     </div>
                     {status !== 'closed' ? (
-                        <Button
-                            variant="ghost"
-                            icon={Archive}
-                            className="mt-auto"
-                            disabled={isClosing}
-                            loading={isClosing}
-                            onClick={closeTicket}
-                        >
-                            Close ticket
-                        </Button>
+                        isConfirmingClose ? (
+                            <div className="mt-auto rounded-2xl bg-amber/10 p-4 ring-1 ring-inset ring-amber/20" role="alertdialog" aria-label="Confirm ticket closure">
+                                <p className="text-sm text-ink">Close this ticket? It will be marked complete.</p>
+                                <div className="mt-4 flex flex-wrap gap-2">
+                                    <Button variant="ghost" disabled={isClosing} onClick={() => setIsConfirmingClose(false)}>Cancel</Button>
+                                    <Button icon={Archive} disabled={isClosing} loading={isClosing} onClick={closeTicket}>Confirm close</Button>
+                                </div>
+                            </div>
+                        ) : (
+                            <Button
+                                variant="ghost"
+                                icon={Archive}
+                                className="mt-auto"
+                                disabled={isClosing}
+                                onClick={() => setIsConfirmingClose(true)}
+                            >
+                                Close ticket
+                            </Button>
+                        )
                     ) : (
                         <Button
                             variant="danger"

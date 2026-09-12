@@ -3,7 +3,7 @@ import { Check, Send } from 'lucide-react'
 import dayjs from 'dayjs'
 import api from '../api'
 import { isStaff } from '../auth'
-import { Button, ErrorNote, Panel } from './ui'
+import { Button, ErrorNote, Panel, Skeleton } from './ui'
 import { fieldClass } from './tokens'
 
 const FOLLOW_UP_LIMIT = 3
@@ -55,31 +55,54 @@ function MessageThread({ ticketId }) {
     }
 
     const waitingForStaff = !isStaff() && consecutiveCustomerMessages(messages) >= FOLLOW_UP_LIMIT
+    const staffViewer = isStaff()
 
     return (
-        <Panel className="mt-4" innerClassName="flex flex-col gap-6 p-8 sm:p-10">
-            <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-ink-faint">Follow-up</p>
+        <Panel className="mt-4" innerClassName="flex flex-col gap-7 p-7 sm:p-10">
+            <div className="flex items-end justify-between gap-4">
+                <div>
+                    <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-ink-faint">Follow-up</p>
+                    <h2 className="mt-3 text-xl">Conversation</h2>
+                </div>
+                {!isLoading && <span className="text-xs tabular-nums text-ink-faint">{messages.length} {messages.length === 1 ? 'message' : 'messages'}</span>}
+            </div>
 
             {isLoading ? (
-                <p className="text-sm text-ink-faint">Loading messages…</p>
+                <div className="space-y-4" role="status" aria-label="Loading messages">
+                    <Skeleton className="h-20 w-[72%] rounded-2xl" />
+                    <Skeleton className="ml-auto h-20 w-[64%] rounded-2xl" />
+                </div>
             ) : messages.length === 0 ? (
-                <p className="text-sm text-ink-faint">No follow-up messages yet.</p>
+                <div className="rounded-2xl bg-shell/70 px-5 py-8 text-center ring-1 ring-inset ring-hairline/60">
+                    <p className="text-sm text-ink-dim">No follow-up messages yet.</p>
+                    <p className="mt-1 text-xs text-ink-faint">Use this thread if the resolution needs clarification.</p>
+                </div>
             ) : (
                 <ul className="flex flex-col gap-4">
-                    {messages.map(message => (
-                        <li key={message.id} className="rounded-2xl bg-shell p-4 ring-1 ring-inset ring-hairline/70">
-                            <div className="mb-1.5 flex items-center justify-between gap-3">
-                                <span className="text-[13px] font-medium text-ink">
-                                    {message.sender_username}
-                                    {message.sender_role !== 'customer' && (
-                                        <span className="ml-2 font-mono text-[10px] uppercase tracking-[0.14em] text-accent">staff</span>
-                                    )}
-                                </span>
-                                <span className="text-[12px] text-ink-faint">{dayjs(message.created_at).format('MMM D · h:mm A')}</span>
-                            </div>
-                            <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink-dim">{message.body}</p>
-                        </li>
-                    ))}
+                    {messages.map(message => {
+                        const own = staffViewer
+                            ? message.sender_role !== 'customer'
+                            : message.sender_role === 'customer'
+                        return (
+                            <li key={message.id} className={`flex ${own ? 'justify-end' : 'justify-start'}`}>
+                                <article className={`w-fit max-w-[88%] rounded-2xl px-5 py-4 ring-1 ring-inset sm:max-w-[76%]
+                                    ${own ? 'bg-accent/[0.07] ring-accent/15' : 'bg-shell ring-hairline/70'}`}>
+                                    <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                        <span className="text-[13px] font-medium text-ink">
+                                            {own ? 'You' : message.sender_username}
+                                        </span>
+                                        {message.sender_role !== 'customer' && (
+                                            <span className="font-mono text-[10px] tracking-[0.1em] text-accent">staff</span>
+                                        )}
+                                        <time className="text-[11px] tabular-nums text-ink-faint" dateTime={message.created_at}>
+                                            {dayjs(message.created_at).format('MMM D · h:mm A')}
+                                        </time>
+                                    </div>
+                                    <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink-dim">{message.body}</p>
+                                </article>
+                            </li>
+                        )
+                    })}
                 </ul>
             )}
 
@@ -90,8 +113,9 @@ function MessageThread({ ticketId }) {
                     You've sent {FOLLOW_UP_LIMIT} follow-ups in a row — please wait for a staff reply before sending more.
                 </p>
             ) : (
-                <div className="flex items-end gap-3">
+                <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-end">
                     <textarea
+                        aria-label="Follow-up message"
                         value={draft}
                         onChange={e => setDraft(e.target.value)}
                         placeholder="Write a follow-up…"

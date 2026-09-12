@@ -12,6 +12,14 @@ function NewTicket() {
     const [isSubmitting, setIsSubmitting] = useState(false)
     const navigate = useNavigate()
 
+    const errorMessage = (err) => {
+        const data = err.response?.data
+        if (!data || typeof data !== 'object') return err.message
+        return Object.entries(data)
+            .map(([field, messages]) => `${field === 'detail' ? '' : `${field}: `}${[].concat(messages).join(' ')}`)
+            .join(' ')
+    }
+
     // Triage is kicked off server-side on create and runs in the background,
     // so submitting is one request and the customer never waits on the agent.
     const handleSubmit = async (e) => {
@@ -22,7 +30,7 @@ function NewTicket() {
             const res = await api.post('/tickets/', { subject, body })
             navigate(`/tickets/${res.data.id}`)
         } catch (err) {
-            setError(err.response?.data ? JSON.stringify(err.response.data) : err.message)
+            setError(errorMessage(err))
             setIsSubmitting(false)
         }
     }
@@ -39,16 +47,34 @@ function NewTicket() {
                 Back to tickets
             </Link>
 
-            <div className="mx-auto mt-12 max-w-2xl">
+            <div className="mx-auto mt-12 max-w-4xl">
                 <Eyebrow>New ticket</Eyebrow>
-                <h1 className="mt-6 text-[clamp(2rem,5vw,3.25rem)]">Tell us what broke.</h1>
+                <h1 className="mt-6 text-[clamp(2rem,5vw,3.25rem)]">What can we help with?</h1>
                 <p className="mt-5 max-w-lg text-[15px] leading-relaxed text-ink-dim">
-                    The agent categorizes it, searches the knowledge base, and drafts a next step — which a
-                    human reviews before anything is sent back to you.
+                    Share the details once. We’ll organize the request and a person will review the proposed response before you receive it.
                 </p>
 
-                <Panel className="mt-12" innerClassName="p-8 sm:p-10">
-                    <form onSubmit={handleSubmit} className="flex flex-col gap-6">
+                <div className="mt-12 grid gap-4 md:grid-cols-12">
+                    <aside className="md:col-span-4">
+                        <Panel innerClassName="p-7 sm:p-8">
+                            <p className="font-mono text-[10px] uppercase tracking-[0.17em] text-ink-faint">What happens next</p>
+                            <ol className="mt-7 space-y-6">
+                                {[
+                                    ['01', 'We read and categorize your request.'],
+                                    ['02', 'The knowledge base is checked for a supported answer.'],
+                                    ['03', 'A person reviews the response before it reaches you.'],
+                                ].map(([step, copy]) => (
+                                    <li key={step} className="flex gap-4">
+                                        <span className="font-mono text-[11px] tabular-nums text-accent">{step}</span>
+                                        <p className="text-[13px] leading-relaxed text-ink-dim">{copy}</p>
+                                    </li>
+                                ))}
+                            </ol>
+                        </Panel>
+                    </aside>
+
+                    <Panel className="md:col-span-8" innerClassName="p-7 sm:p-10">
+                    <form onSubmit={handleSubmit} className="flex flex-col gap-7">
                         <Field label="Subject">
                             <input
                                 type="text"
@@ -56,10 +82,11 @@ function NewTicket() {
                                 onChange={(e) => setSubject(e.target.value)}
                                 required
                                 placeholder="Short summary of the issue"
+                                autoFocus
                                 className={fieldClass}
                             />
                         </Field>
-                        <Field label="Details">
+                        <Field label="Details" hint={body.length > 0 ? `${body.length} characters` : 'Include steps and error messages'}>
                             <textarea
                                 value={body}
                                 onChange={(e) => setBody(e.target.value)}
@@ -77,12 +104,13 @@ function NewTicket() {
                             icon={ArrowUpRight}
                             loading={isSubmitting}
                             disabled={isSubmitting}
-                            className="mt-1 self-start"
+                            className="mt-1 w-full justify-between sm:w-auto sm:self-start"
                         >
                             {isSubmitting ? 'Submitting' : 'Submit ticket'}
                         </Button>
                     </form>
-                </Panel>
+                    </Panel>
+                </div>
             </div>
         </div>
     )

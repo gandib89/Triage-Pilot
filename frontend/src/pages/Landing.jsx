@@ -38,7 +38,7 @@ function Landing() {
     return (
         <div className="relative z-10 min-h-[100dvh]">
             <header className="sticky top-0 z-30 flex justify-center px-4 pt-5 sm:pt-6">
-                <nav className="flex w-full max-w-3xl items-center justify-between gap-8 rounded-full bg-core/75 px-2 py-2 pl-5 ring-1 ring-inset ring-hairline/70 backdrop-blur-2xl sm:w-max">
+                <nav aria-label="Public navigation" className="flex w-full max-w-3xl items-center justify-between gap-8 rounded-full bg-core/75 px-2 py-2 pl-5 ring-1 ring-inset ring-hairline/70 backdrop-blur-2xl sm:w-max">
                     <Mark />
                     <Link
                         to="/login"
@@ -57,21 +57,19 @@ function Landing() {
                     transition={{ duration: 0.95, ease: [0.32, 0.72, 0, 1] }}
                     className="grid gap-14 md:grid-cols-12 md:items-end"
                 >
-                    <div className="md:col-span-8">
+                    <div className="md:col-span-7">
                         <Eyebrow>
                             <span className="size-1 rounded-full bg-accent" />
                             Human-in-the-loop support
                         </Eyebrow>
-                        <h1 className="mt-7 text-[clamp(2.75rem,8vw,5.75rem)] font-medium">
-                            Your queue,
-                            <br />
-                            <span className="text-ink-faint">mostly handled</span>
-                            <br />
-                            before you open it.
+                        <h1 className="mt-7 text-[clamp(3rem,7vw,5.35rem)] font-medium">
+                            <span className="block">Your queue,</span>
+                            <span className="block text-ink-faint">ready before</span>
+                            <span className="block">you open it.</span>
                         </h1>
                     </div>
 
-                    <div className="md:col-span-4 md:pb-4">
+                    <div className="md:col-span-5 md:pb-4 md:pl-10">
                         <p className="text-[17px] leading-relaxed text-ink-dim">
                             Every ticket arrives prioritized, with a reply already drafted against your knowledge
                             base. Approve it, tweak it, or send it back — nothing reaches a customer without you.
@@ -154,7 +152,7 @@ function Landing() {
                     </div>
                 </Panel>
                 <p className="mt-5 text-center font-mono text-[11px] uppercase tracking-[0.18em] text-ink-faint">
-                    The real queue, on a real ticket
+                    Product preview · sample ticket
                 </p>
             </Reveal>
 

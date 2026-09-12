@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Geist", system-ui, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
 
   /* Surfaces */
   --color-void: #FBFBFE;        /* page ground */
@@ -33,6 +33,7 @@
 
 html {
   background: var(--color-void);
+  scroll-behavior: smooth;
 }
 
 body {
@@ -52,6 +53,26 @@ h1, h2, h3 {
   letter-spacing: -0.038em;
   line-height: 1.03;
   font-weight: 500;
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+button,
+a,
+input,
+textarea {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
 }
 
 ::selection {
@@ -71,6 +92,16 @@ h1, h2, h3 {
     radial-gradient(70rem 48rem at 50% 110%, rgba(0, 113, 227, 0.035), transparent 66%);
 }
 
+/* A quiet paper grain keeps the large pale surfaces from reading as flat UI
+   chrome. It is intentionally below the threshold of visible decoration. */
+.atmosphere::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.022;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 160 160' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.86' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.7'/%3E%3C/svg%3E");
+}
+
 /* Diffused ambient lift — no hard drop shadow, no gray outline. */
 .bevel {
   box-shadow:
@@ -82,6 +113,60 @@ h1, h2, h3 {
 .field:focus {
   border-color: rgba(0, 113, 227, 0.55);
   box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.12);
+}
+
+.field::placeholder {
+  opacity: 0.72;
+}
+
+.skip-link {
+  position: fixed;
+  left: 1rem;
+  top: 1rem;
+  z-index: 50;
+  transform: translateY(-5rem);
+  border-radius: 999px;
+  background: var(--color-ink);
+  color: white;
+  padding: 0.7rem 1rem;
+  font-size: 0.875rem;
+  transition: transform 180ms var(--ease-fluid);
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+
+.skeleton-sheen {
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--color-hairline) 55%, transparent);
+}
+
+.skeleton-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.72), transparent);
+  animation: skeleton-sweep 1.5s ease-in-out infinite;
+}
+
+@keyframes skeleton-sweep {
+  to { transform: translateX(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 * {

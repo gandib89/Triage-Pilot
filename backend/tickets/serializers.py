@@ -2,15 +2,64 @@ import uuid
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework import serializers
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.state import token_backend
+from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
-from .models import Ticket, DecisionLog, TicketMessage, UserProfile, TokenFamily
-from .otp import send_otp_email
+from .models import Ticket, DecisionLog, TicketMessage, UserProfile, TokenFamily, PasswordResetCode, DocumentChunk
+from .otp import send_otp_email, send_password_reset_email
+from .knowledge_base import KB_ARTICLES
+
+
+def citation_details(sources):
+    """Turn stored source IDs into evidence a reviewer can recognise."""
+    values = sources if isinstance(sources, list) else [sources] if sources else []
+    source_ids = [str(source) for source in values]
+    static_articles = {article['id']: article for article in KB_ARTICLES}
+    chunk_ids = [int(source[3:]) for source in source_ids
+                 if source.startswith('DOC') and source[3:].isdigit()]
+    chunks = {
+        f'DOC{chunk.pk}': chunk
+        for chunk in DocumentChunk.objects.filter(pk__in=chunk_ids).only(
+            'id', 'document_name', 'page', 'section', 'content')
+    }
+
+    details = []
+    for source_id in source_ids:
+        article = static_articles.get(source_id)
+        chunk = chunks.get(source_id)
+        if article:
+            details.append({
+                'id': source_id,
+                'title': article['title'],
+                'excerpt': article['content'][:280],
+                'location': 'Knowledge base article',
+            })
+        elif chunk:
+            details.append({
+                'id': source_id,
+                'title': chunk.document_name,
+                'excerpt': chunk.content[:280],
+                'location': ' · '.join(filter(None, [
+                    f'p. {chunk.page}', chunk.section,
+                ])),
+            })
+        else:
+            details.append({
+                'id': source_id,
+                'title': source_id,
+                'excerpt': 'The cited source is no longer available in the knowledge base.',
+                'location': 'Unavailable source',
+            })
+    return details
 
 
 class TicketSerializer(serializers.ModelSerializer):
@@ -21,7 +70,24 @@ class TicketSerializer(serializers.ModelSerializer):
         model = Ticket
         fields = ['id', 'subject', 'body', 'category', 'urgency', 'status',
                   'created_at', 'updated_at', 'resolution', 'created_by_username']
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id', 'category', 'urgency', 'status', 'created_at', 'updated_at',
+            'resolution', 'created_by_username',
+        ]
+
+    def validate_subject(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('Subject cannot be blank.')
+        return value
+
+    def validate_body(self, value):
+        value = value.strip()
+        if len(value) < 10:
+            raise serializers.ValidationError('Please provide at least 10 characters.')
+        if len(value) > 10_000:
+            raise serializers.ValidationError('Ticket details cannot exceed 10,000 characters.')
+        return value
 
     def get_created_by_username(self, obj):
         return obj.created_by.username if obj.created_by else None
@@ -29,19 +95,27 @@ class TicketSerializer(serializers.ModelSerializer):
     def get_resolution(self, obj):
         """The customer-facing reply, once staff has approved or edited one.
         None for a rejected decision — nothing was sent to the customer."""
-        decision = obj.decisions.filter(
-            human_decision__in=['approved', 'edited']).order_by('-decided_at').first()
+        decisions = [
+            item for item in obj.decisions.all()
+            if item.human_decision in ('approved', 'edited')
+        ]
+        decision = max(
+            decisions,
+            key=lambda item: item.decided_at or item.created_at,
+            default=None,
+        )
         if not decision:
             return None
         return {
             'reply': decision.edited_action or decision.proposed_action,
             'sources': decision.sources_used,
+            'source_details': citation_details(decision.sources_used),
             'decided_at': decision.decided_at,
         }
 
 
 class TicketMessageSerializer(serializers.ModelSerializer):
-    sender_username = serializers.CharField(source='sender.username', read_only=True)
+    sender_username = serializers.SerializerMethodField()
     sender_role = serializers.SerializerMethodField()
 
     class Meta:
@@ -50,19 +124,47 @@ class TicketMessageSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'sender_username', 'sender_role', 'created_at']
 
     def get_sender_role(self, obj):
+        if obj.sender_role_snapshot:
+            return obj.sender_role_snapshot
         profile = getattr(obj.sender, 'profile', None)
         return profile.role if profile else 'customer'
+
+    def get_sender_username(self, obj):
+        return obj.sender_username_snapshot or (obj.sender.username if obj.sender else 'Deleted user')
+
+    def validate_body(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('Message cannot be blank.')
+        if len(value) > 5_000:
+            raise serializers.ValidationError('Message cannot exceed 5,000 characters.')
+        return value
 
 
 class DecisionLogSerializer(serializers.ModelSerializer):
     ticket = TicketSerializer(read_only=True)
+    reviewed_by_username = serializers.CharField(
+        source='reviewed_by.username', read_only=True, allow_null=True)
+    triage_job_state = serializers.SerializerMethodField()
+    source_details = serializers.SerializerMethodField()
 
     class Meta:
         model = DecisionLog
         fields = ['id', 'ticket', 'agent_reasoning', 'proposed_action',
                   'human_decision', 'sources_used', 'edited_action',
-                  'triage_error', 'decided_at', 'created_at']
+                  'source_details',
+                  'triage_error', 'triage_job_state', 'reviewed_by_username',
+                  'decided_at', 'created_at']
         read_only_fields = fields
+
+    def get_triage_job_state(self, obj):
+        try:
+            return obj.triage_job.state
+        except (AttributeError, ObjectDoesNotExist):
+            return None
+
+    def get_source_details(self, obj):
+        return citation_details(obj.sources_used)
 
 
 class DecisionLogDecideSerializer(serializers.Serializer):
@@ -126,14 +228,25 @@ class RegisterSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('An account with this email already exists.')
         return value
 
+    def validate(self, attrs):
+        candidate = User(username=attrs.get('username'), email=attrs.get('email'))
+        try:
+            validate_password(attrs.get('password'), user=candidate)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'password': list(exc.messages)}) from exc
+        return attrs
+
     def create(self, validated_data):
-        user = User.objects.create_user(**validated_data)
-        profile = user.profile
-        profile.role = 'customer'
-        profile.email_verified = False
-        profile.save(update_fields=['role', 'email_verified'])
-        code = profile.generate_otp()
-        send_otp_email(user, code)
+        # Sending inside the transaction means an SMTP failure rolls back the
+        # account instead of leaving an unusable half-registration.
+        with transaction.atomic():
+            user = User.objects.create_user(**validated_data)
+            profile = user.profile
+            profile.role = 'customer'
+            profile.email_verified = False
+            profile.save(update_fields=['role', 'email_verified'])
+            code = profile.generate_otp()
+            send_otp_email(user, code)
         return user
 
 
@@ -145,11 +258,12 @@ class VerifyOTPSerializer(serializers.Serializer):
         try:
             user = User.objects.get(username=data['username'])
         except User.DoesNotExist:
-            raise serializers.ValidationError({'username': 'No such account.'})
+            raise serializers.ValidationError({'detail': 'That code is invalid or has expired.'})
 
-        profile = getattr(user, 'profile', None)
-        if not profile:
-            raise serializers.ValidationError({'username': 'No such account.'})
+        try:
+            profile = UserProfile.objects.select_for_update().get(user=user)
+        except UserProfile.DoesNotExist:
+            raise serializers.ValidationError({'detail': 'That code is invalid or has expired.'})
         if profile.email_verified:
             raise serializers.ValidationError({'detail': 'Email is already verified.'})
         if not profile.verify_otp(data['otp']):
@@ -166,23 +280,99 @@ class ResendOTPSerializer(serializers.Serializer):
         try:
             user = User.objects.get(username=data['username'])
         except User.DoesNotExist:
-            raise serializers.ValidationError({'username': 'No such account.'})
+            data['user'] = None
+            data['profile'] = None
+            return data
 
-        profile = getattr(user, 'profile', None)
-        if not profile:
-            raise serializers.ValidationError({'username': 'No such account.'})
+        try:
+            profile = UserProfile.objects.select_for_update().get(user=user)
+        except UserProfile.DoesNotExist:
+            data['user'] = None
+            data['profile'] = None
+            return data
         if profile.email_verified:
-            raise serializers.ValidationError({'detail': 'Email is already verified.'})
+            data['user'] = None
+            data['profile'] = None
+            return data
 
         remaining = profile.otp_cooldown_remaining()
         if remaining:
-            raise serializers.ValidationError({
-                'detail': f'Please wait {remaining}s before requesting another code.',
-            })
+            data['user'] = None
+            data['profile'] = None
+            return data
 
         data['user'] = user
         data['profile'] = profile
         return data
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    """
+    Always succeeds from the caller's point of view — whether or not the
+    email matches an account is never revealed, so this can't be used to
+    enumerate registered users.
+    """
+    email = serializers.EmailField()
+
+    def save(self):
+        try:
+            user = User.objects.filter(
+                email__iexact=self.validated_data['email']).order_by('id').first()
+        except (TypeError, ValueError):
+            return
+        if not user:
+            return
+        with transaction.atomic():
+            code = PasswordResetCode.issue(user)
+            send_password_reset_email(user, code.raw_code)
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    code = serializers.CharField(min_length=6, max_length=6)
+    new_password = serializers.CharField(write_only=True, min_length=8)
+
+    def validate_new_password(self, value):
+        try:
+            validate_password(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(list(exc.messages)) from exc
+        return value
+
+    def validate(self, data):
+        try:
+            user = User.objects.filter(email__iexact=data['email']).order_by('id').first()
+        except (TypeError, ValueError):
+            raise serializers.ValidationError({'detail': 'That code is invalid or has expired.'})
+        if not user:
+            raise serializers.ValidationError({'detail': 'That code is invalid or has expired.'})
+        data['user'] = user
+        return data
+
+    def save(self):
+        with transaction.atomic():
+            user = User.objects.select_for_update().get(pk=self.validated_data['user'].pk)
+            reset_code = PasswordResetCode.objects.select_for_update().filter(
+                user=user, used=False).order_by('-created_at').first()
+            if not reset_code or not reset_code.verify(self.validated_data['code']):
+                raise serializers.ValidationError(
+                    {'detail': 'That code is invalid or has expired.'})
+
+            try:
+                validate_password(self.validated_data['new_password'], user=user)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({'new_password': list(exc.messages)}) from exc
+
+            user.set_password(self.validated_data['new_password'])
+            user.save(update_fields=['password'])
+            reset_code.used = True
+            reset_code.save(update_fields=['used'])
+            PasswordResetCode.objects.filter(user=user, used=False).update(used=True)
+
+            # Explicitly revoke every refresh session as defense in depth; the
+            # password-hash claim also invalidates already-issued access JWTs.
+            for outstanding in OutstandingToken.objects.filter(user=user):
+                BlacklistedToken.objects.get_or_create(token=outstanding)
 
 
 class CookieTokenRefreshSerializer(serializers.Serializer):
@@ -216,6 +406,14 @@ class CookieTokenRefreshSerializer(serializers.Serializer):
             raise InvalidToken('No active account found for the given token.')
         if not jwt_settings.USER_AUTHENTICATION_RULE(user):
             raise InvalidToken('No active account found for the given token.')
+        if (jwt_settings.CHECK_REVOKE_TOKEN
+                and refresh.payload.get(jwt_settings.REVOKE_TOKEN_CLAIM)
+                != get_md5_hash_password(user.password)):
+            try:
+                refresh.blacklist()
+            except AttributeError:
+                pass
+            raise InvalidToken('The account password has changed; sign in again.')
 
         data = {'access': str(refresh.access_token)}
 
@@ -250,7 +448,8 @@ class CookieTokenRefreshSerializer(serializers.Serializer):
         except TokenFamily.DoesNotExist:
             family_id = uuid.uuid4()
         new_outstanding = OutstandingToken.objects.get(jti=new_jti)
-        TokenFamily.objects.create(outstanding_token=new_outstanding, family_id=family_id)
+        TokenFamily.objects.update_or_create(
+            outstanding_token=new_outstanding, defaults={'family_id': family_id})
 
     @staticmethod
     def _revoke_family(compromised_jti):

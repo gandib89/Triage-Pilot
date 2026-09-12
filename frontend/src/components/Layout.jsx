@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { Inbox, ListChecks, LogOut } from 'lucide-react'
 import api from '../api'
@@ -28,8 +28,9 @@ function NavPill({ to, active, icon: Icon, children, onClick }) {
         <Link
             to={to}
             onClick={onClick}
+            aria-current={active ? 'page' : undefined}
             className={`flex items-center gap-2 rounded-full px-4 py-2 text-sm transition-all duration-500 ease-fluid
-                ${active ? 'bg-shell text-ink' : 'text-ink-dim hover:text-ink'}`}
+                ${active ? 'bg-shell text-ink ring-1 ring-inset ring-hairline/60' : 'text-ink-dim hover:bg-shell/70 hover:text-ink'}`}
         >
             <Icon size={15} {...hairline} className={active ? 'text-accent' : ''} />
             {children}
@@ -41,8 +42,45 @@ function Layout({ children }) {
     const navigate = useNavigate()
     const location = useLocation()
     const [open, setOpen] = useState(false)
+    const menuButtonRef = useRef(null)
+    const menuRef = useRef(null)
     const staff = isStaff()
     const homePath = staff ? '/triage' : '/tickets'
+
+    const closeMenu = useCallback(() => {
+        setOpen(false)
+        requestAnimationFrame(() => menuButtonRef.current?.focus())
+    }, [])
+
+    useEffect(() => {
+        if (!open) return
+        const onKeyDown = (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault()
+                closeMenu()
+                return
+            }
+            if (event.key !== 'Tab') return
+            const focusable = menuRef.current?.querySelectorAll('a[href], button:not([disabled])')
+            if (!focusable?.length) return
+            const first = focusable[0]
+            const last = focusable[focusable.length - 1]
+            if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault()
+                last.focus()
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault()
+                first.focus()
+            }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        document.body.style.overflow = 'hidden'
+        requestAnimationFrame(() => menuRef.current?.querySelector('a[href], button:not([disabled])')?.focus())
+        return () => {
+            document.removeEventListener('keydown', onKeyDown)
+            document.body.style.overflow = ''
+        }
+    }, [closeMenu, open])
 
     const handleLogout = async () => {
         try {
@@ -61,6 +99,7 @@ function Layout({ children }) {
 
     return (
         <div className="relative min-h-[100dvh]">
+            <a href="#main-content" className="skip-link">Skip to content</a>
             {/* Fluid island — detached from the top edge, glass, never glued. */}
             <header className="sticky top-0 z-30 flex justify-center px-4 pt-5 sm:pt-6">
                 <nav
@@ -76,6 +115,7 @@ function Layout({ children }) {
                             {primary.label}
                         </NavPill>
                         <button
+                            type="button"
                             onClick={handleLogout}
                             className="flex cursor-pointer items-center gap-2 rounded-full px-4 py-2 text-sm text-ink-dim
                                 transition-colors duration-500 ease-fluid hover:text-ink"
@@ -87,7 +127,9 @@ function Layout({ children }) {
 
                     {/* Hamburger that morphs into an X rather than swapping glyphs. */}
                     <button
-                        onClick={() => setOpen(!open)}
+                        type="button"
+                        ref={menuButtonRef}
+                        onClick={() => open ? closeMenu() : setOpen(true)}
                         aria-label={open ? 'Close menu' : 'Open menu'}
                         aria-expanded={open}
                         className="relative flex size-9 cursor-pointer items-center justify-center rounded-full
@@ -107,16 +149,21 @@ function Layout({ children }) {
 
             {/* Screen-filling glass overlay with staggered mask reveal. */}
             <div
+                ref={menuRef}
+                role="dialog"
+                aria-modal="true"
+                aria-label="Navigation menu"
                 className={`fixed inset-0 z-20 bg-core/85 backdrop-blur-3xl transition-opacity duration-700 ease-fluid sm:hidden
                     ${open ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
             >
                 <div className="flex min-h-[100dvh] flex-col justify-center gap-2 px-8">
                     {[
-                        <NavPill key="primary" to={primary.to} active={active} icon={primary.icon} onClick={() => setOpen(false)}>
+                        <NavPill key="primary" to={primary.to} active={active} icon={primary.icon} onClick={closeMenu}>
                             <span className="text-3xl tracking-[-0.03em]">{primary.label}</span>
                         </NavPill>,
                         <button
                             key="logout"
+                            type="button"
                             onClick={handleLogout}
                             className="flex cursor-pointer items-center gap-2 px-4 py-2 text-3xl tracking-[-0.03em] text-ink-dim"
                         >
@@ -136,7 +183,7 @@ function Layout({ children }) {
                 </div>
             </div>
 
-            <main className="relative z-10 mx-auto w-full max-w-6xl px-4 pb-32 pt-14 sm:px-8 sm:pt-24">
+            <main id="main-content" tabIndex={-1} className="relative z-10 mx-auto w-full max-w-6xl px-4 pb-32 pt-14 sm:px-8 sm:pt-20">
                 <PageFade key={location.pathname}>{children}</PageFade>
             </main>
         </div>

@@ -14,7 +14,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 import os
 
-load_dotenv()
+# Local `.env` loading is a development convenience only. Container and hosted
+# environments inject settings directly and set DJANGO_LOAD_DOTENV=False.
+if os.environ.get('DJANGO_LOAD_DOTENV', 'True').lower() == 'true':
+    load_dotenv()
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -46,11 +49,19 @@ REST_FRAMEWORK = {
     ],
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 10,
+    'EXCEPTION_HANDLER': 'tickets.exceptions.api_exception_handler',
     'DEFAULT_THROTTLE_RATES': {
         # Distinct from the follow-up-message limiter in TicketViewSet.
         'login': '5/min',
         'register': '3/min',
         'triage_retry': '10/min',
+        'password_reset': '5/min',
+        'login_account': '5/min',
+        'verify_otp': '8/min',
+        'resend_otp': '3/min',
+        'ticket_create': '10/hour',
+        'ticket_message': '30/min',
+        'token_refresh': '30/min',
     },
 }
 
@@ -81,6 +92,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "tickets.middleware.RequestIDMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -114,18 +126,25 @@ WSGI_APPLICATION = "backend.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/4.2/ref/settings/#databases
 
-# Falls back to SQLite (zero-setup local dev); set POSTGRES_DB to switch to
-# Postgres for anything that isn't a laptop — psycopg2-binary is already
-# installed for exactly this.
-if os.environ.get('POSTGRES_DB'):
+# PostgreSQL is the application default. SQLite now exists only as an explicit
+# legacy/test escape hatch (USE_SQLITE=True), never as a silent fallback.
+USE_SQLITE = os.environ.get('USE_SQLITE', 'False').lower() == 'true'
+if not USE_SQLITE:
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.environ['POSTGRES_DB'],
-            "USER": os.environ.get('POSTGRES_USER', 'postgres'),
+            "NAME": os.environ.get('POSTGRES_DB', 'triagepilot'),
+            "USER": os.environ.get('POSTGRES_USER', 'triagepilot'),
             "PASSWORD": os.environ.get('POSTGRES_PASSWORD', ''),
             "HOST": os.environ.get('POSTGRES_HOST', 'localhost'),
             "PORT": os.environ.get('POSTGRES_PORT', '5432'),
+            "CONN_MAX_AGE": int(os.environ.get('POSTGRES_CONN_MAX_AGE', '60')),
+            "CONN_HEALTH_CHECKS": True,
+            "OPTIONS": {
+                "connect_timeout": int(os.environ.get('POSTGRES_CONNECT_TIMEOUT', '5')),
+                **({"sslmode": os.environ['POSTGRES_SSLMODE']}
+                   if os.environ.get('POSTGRES_SSLMODE') else {}),
+            },
         }
     }
 else:
@@ -189,11 +208,17 @@ MEDIA_ROOT = BASE_DIR / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 CORS_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get(
-    'CORS_ALLOWED_ORIGINS', 'http://localhost:5173').split(',') if o.strip()]
+    'CORS_ALLOWED_ORIGINS', 'http://localhost:5173' if DEBUG else '').split(',') if o.strip()]
 CORS_ALLOW_CREDENTIALS = True
+CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.environ.get(
+    'CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
+
+# Use this only behind a trusted proxy that overwrites X-Forwarded-Proto.
+if os.environ.get('TRUST_PROXY_SSL_HEADER', 'False').lower() == 'true':
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 if not DEBUG:
-    SECURE_SSL_REDIRECT = True
+    SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'True').lower() == 'true'
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
@@ -201,23 +226,29 @@ if not DEBUG:
     CSRF_COOKIE_SECURE = True
 
 SIMPLE_JWT = {
-    # Access token expires in 1 hour
-    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
+    # Short access lifetime bounds exposure after logout or credential theft.
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=15),
     # Refresh token expires in 7 days
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
     # Get new refresh token when refreshing
     'ROTATE_REFRESH_TOKENS': True,
-    # Don't blacklist old tokens (simpler for now)
+    # Blacklist the previous token after each rotation.
     'BLACKLIST_AFTER_ROTATION': True,
     # Authorization: Bearer <token>
     'AUTH_HEADER_TYPES': ('Bearer',),
+    # Adds a password-hash claim and rejects access/refresh tokens after a
+    # password change (including password reset).
+    'CHECK_REVOKE_TOKEN': True,
 }
 
 # The refresh token travels in an httpOnly cookie instead of the response
 # body/localStorage — see CookieTokenRefreshView / CustomTokenObtainPairView.
 REFRESH_TOKEN_COOKIE_NAME = 'refresh_token'
-REFRESH_TOKEN_COOKIE_PATH = '/api/token/'
-REFRESH_TOKEN_COOKIE_SECURE = not DEBUG
+# Logout lives at /api/logout/, so the cookie must cover the API prefix in
+# order for the server to blacklist it before clearing it.
+REFRESH_TOKEN_COOKIE_PATH = '/api/'
+REFRESH_TOKEN_COOKIE_SECURE = (
+    os.environ.get('COOKIE_SECURE', 'True' if not DEBUG else 'False').lower() == 'true')
 
 # Email (used to send signup OTP codes). Defaults to printing to the console
 # so verification works locally with zero setup; set EMAIL_HOST_USER /
@@ -225,6 +256,7 @@ REFRESH_TOKEN_COOKIE_SECURE = not DEBUG
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'TriagePilot <no-reply@triagepilot.local>')
 EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER')
 EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD')
+EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', '10'))
 
 if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
     EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
@@ -234,21 +266,57 @@ if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
 else:
     EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
-# Structured-enough logging to stdout: a process manager (systemd, Docker,
-# Gunicorn) captures stdout already, so this is the whole observability story
-# until a real error tracker (Sentry etc.) is wired in.
+if (not DEBUG and os.environ.get('REQUIRE_PRODUCTION_EMAIL', 'True').lower() == 'true'
+        and not (EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)):
+    raise RuntimeError(
+        'Production email is required: set EMAIL_HOST_USER and EMAIL_HOST_PASSWORD.')
+
+# DRF throttles must share state across Gunicorn replicas. LocMem remains a
+# zero-setup development fallback; production startup rejects it below.
+REDIS_URL = os.environ.get('REDIS_URL')
+if REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': REDIS_URL,
+            'OPTIONS': {'CLIENT_CLASS': 'django_redis.client.DefaultClient'},
+            'KEY_PREFIX': 'triagepilot',
+            'TIMEOUT': 300,
+        }
+    }
+elif not DEBUG and os.environ.get('REQUIRE_SHARED_CACHE', 'True').lower() == 'true':
+    raise RuntimeError('Production shared cache is required: set REDIS_URL.')
+
+# Explicit resource ceilings protect storage and the downstream LLM. Field-
+# level limits are also enforced by serializers.
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.environ.get('DATA_UPLOAD_MAX_MEMORY_SIZE', 1_048_576))
+FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.environ.get('FILE_UPLOAD_MAX_MEMORY_SIZE', 10_485_760))
+
+OLLAMA_HOST = os.environ.get('OLLAMA_HOST', 'http://localhost:11434')
+OLLAMA_CHAT_MODEL = os.environ.get('OLLAMA_CHAT_MODEL', 'llama3.2:latest')
+OLLAMA_EMBED_MODEL = os.environ.get('OLLAMA_EMBED_MODEL', 'mxbai-embed-large:latest')
+ALLOW_STATIC_KB_FALLBACK = (
+    os.environ.get(
+        'ALLOW_STATIC_KB_FALLBACK', 'True' if DEBUG else 'False'
+    ).lower() == 'true'
+)
+
+# Structured JSON logging to stdout; the request-id filter correlates API logs
+# without placing ticket contents or credentials in the event envelope.
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'default': {
-            'format': '%(asctime)s %(levelname)s %(name)s %(message)s',
-        },
+        'json': {'()': 'tickets.logging.JSONFormatter'},
+    },
+    'filters': {
+        'request_id': {'()': 'tickets.logging.RequestIDFilter'},
     },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
-            'formatter': 'default',
+            'formatter': 'json',
+            'filters': ['request_id'],
         },
     },
     'root': {

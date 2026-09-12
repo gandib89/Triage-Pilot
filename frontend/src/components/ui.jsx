@@ -1,6 +1,6 @@
 import { motion, useReducedMotion } from 'framer-motion'
 import { Link } from 'react-router-dom'
-import { LoaderCircle } from 'lucide-react'
+import { ArrowUpRight, RotateCw } from 'lucide-react'
 import { hairline } from './tokens'
 
 const FLUID = [0.32, 0.72, 0, 1]
@@ -51,7 +51,7 @@ export function Button({
             {...(to ? { to } : { type: 'button' })}
             {...rest}
             className={`group inline-flex cursor-pointer items-center gap-3 rounded-full py-2 pl-6 text-sm font-medium
-                transition-all duration-500 ease-fluid active:scale-[0.98]
+                transition-all duration-300 ease-fluid hover:-translate-y-px active:translate-y-0 active:scale-[0.98]
                 disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100
                 ${Icon || loading ? 'pr-2' : 'pr-6'} ${variants[variant]} ${className}`}
         >
@@ -62,7 +62,7 @@ export function Button({
                         group-hover:translate-x-0.5 group-hover:-translate-y-px group-hover:scale-105 ${nestedTone[variant]}`}
                 >
                     {loading
-                        ? <LoaderCircle size={15} {...hairline} className="animate-spin" />
+                        ? <span className="size-3.5 animate-pulse rounded-full bg-current/50" aria-hidden="true" />
                         : <Icon size={15} {...hairline} />}
                 </span>
             )}
@@ -94,8 +94,8 @@ const tones = {
 export function Tag({ children, tone = 'neutral', className = '' }) {
     return (
         <span
-            className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-[10px] uppercase
-                tracking-[0.12em] ring-1 ring-inset ${tones[tone]} ${className}`}
+            className={`inline-flex items-center rounded-full px-2.5 py-1 font-mono text-[10px]
+                tracking-[0.06em] ring-1 ring-inset ${tones[tone]} ${className}`}
         >
             {children}
         </span>
@@ -132,19 +132,83 @@ export function Reveal({ children, delay = 0, className = '', ...rest }) {
     )
 }
 
+export function Skeleton({ className = '' }) {
+    return (
+        <span className={`skeleton-sheen block rounded-full ${className}`} aria-hidden="true" />
+    )
+}
+
 export function Loading({ label = 'Loading' }) {
     return (
-        <div className="flex items-center gap-3 py-24 text-sm text-ink-dim">
-            <LoaderCircle size={16} {...hairline} className="animate-spin text-accent" />
-            <span className="font-mono text-[11px] uppercase tracking-[0.2em]">{label}</span>
+        <div className="py-5" role="status" aria-live="polite">
+            <span className="sr-only">{label}</span>
+            <div className="mb-12 space-y-4">
+                <Skeleton className="h-4 w-24" />
+                <Skeleton className="h-11 w-64 max-w-[70vw]" />
+            </div>
+            <div className="rounded-shell bg-shell p-1.5 ring-1 ring-hairline/60">
+                <div className="divide-y divide-hairline/60 overflow-hidden rounded-core bg-core px-6">
+                    {[0, 1, 2, 3].map((row) => (
+                        <div key={row} className="flex items-center gap-5 py-6">
+                            <div className="min-w-0 flex-1 space-y-3">
+                                <Skeleton className="h-4 w-[min(28rem,78%)]" />
+                                <Skeleton className="h-3 w-[min(38rem,92%)]" />
+                            </div>
+                            <Skeleton className="h-7 w-20 shrink-0" />
+                        </div>
+                    ))}
+                </div>
+            </div>
         </div>
     )
 }
 
 export function ErrorNote({ children }) {
     return (
-        <p className="rounded-2xl bg-danger/[0.07] px-4 py-3 text-sm text-danger ring-1 ring-inset ring-danger/20">
+        <p role="alert" className="rounded-2xl bg-danger/[0.07] px-4 py-3 text-sm text-danger ring-1 ring-inset ring-danger/20">
             {children}
         </p>
+    )
+}
+
+export function ErrorState({ title = 'Something went wrong', children, onRetry }) {
+    return (
+        <Panel innerClassName="flex min-h-72 flex-col items-center justify-center px-6 py-16 text-center">
+            <h2 className="text-xl text-ink">{title}</h2>
+            <p className="mt-3 max-w-sm text-sm leading-relaxed text-ink-dim" role="alert">
+                {children}
+            </p>
+            {onRetry && (
+                <Button icon={RotateCw} variant="ghost" className="mt-7" onClick={onRetry}>
+                    Try again
+                </Button>
+            )}
+        </Panel>
+    )
+}
+
+export function EmptyState({ icon: Icon, title, body, actionLabel, actionTo, onAction }) {
+    const action = actionLabel && (actionTo || onAction)
+    return (
+        <Panel innerClassName="flex min-h-72 flex-col items-center justify-center px-6 py-16 text-center">
+            {Icon && (
+                <span className="mb-6 flex size-12 items-center justify-center rounded-2xl bg-shell text-accent ring-1 ring-inset ring-hairline/70">
+                    <Icon size={20} {...hairline} />
+                </span>
+            )}
+            <h2 className="text-xl text-ink">{title}</h2>
+            {body && <p className="mt-3 max-w-sm text-sm leading-relaxed text-ink-dim">{body}</p>}
+            {action && (
+                <Button
+                    to={actionTo}
+                    onClick={onAction}
+                    icon={ArrowUpRight}
+                    variant="ghost"
+                    className="mt-7"
+                >
+                    {actionLabel}
+                </Button>
+            )}
+        </Panel>
     )
 }

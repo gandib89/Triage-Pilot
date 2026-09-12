@@ -21,12 +21,13 @@ from operator import mul
 from typing import Dict, Iterable, List, Optional
 
 import ollama
+from django.conf import settings
 from django.db.models import Q
 from pypdf import PdfReader
 
 from .models import DocumentChunk
 
-EMBED_MODEL = "mxbai-embed-large"
+EMBED_MODEL = "mxbai-embed-large:latest"
 EMBED_DIM = 1024
 
 # Chunk sizing. No tokenizer is installed, so tokens are estimated at ~4 chars
@@ -227,13 +228,19 @@ def _normalise(vector: List[float]) -> List[float]:
     return [v / norm for v in vector] if norm else vector
 
 
-def embed_texts(texts: List[str], model: str = EMBED_MODEL) -> List[List[float]]:
+def embed_texts(texts: List[str], model: str = None) -> List[List[float]]:
     """Embed texts with Ollama, returned as unit vectors so cosine similarity
     is a plain dot product (and so pgvector can use its cosine ops later)."""
     if not texts:
         return []
-    response = ollama.embed(model=model, input=texts)
-    return [_normalise(v) for v in response["embeddings"]]
+    client = ollama.Client(host=settings.OLLAMA_HOST, timeout=60)
+    response = client.embed(model=model or settings.OLLAMA_EMBED_MODEL, input=texts)
+    vectors = response["embeddings"]
+    if len(vectors) != len(texts):
+        raise ValueError('Embedding service returned the wrong number of vectors.')
+    if any(len(vector) != EMBED_DIM for vector in vectors):
+        raise ValueError(f'Embedding service returned a vector with dimension other than {EMBED_DIM}.')
+    return [_normalise(v) for v in vectors]
 
 
 # --------------------------------------------------------------------------
@@ -249,8 +256,6 @@ def ingest_pdf(pdf_path: str, document_name: Optional[str] = None,
     if not chunks:
         return 0
 
-    DocumentChunk.objects.filter(document_name=document_name).delete()
-
     rows = []
     for start in range(0, len(chunks), batch_size):
         batch = chunks[start:start + batch_size]
@@ -258,7 +263,11 @@ def ingest_pdf(pdf_path: str, document_name: Optional[str] = None,
         rows.extend(DocumentChunk(embedding=vector, **chunk)
                     for chunk, vector in zip(batch, vectors))
 
-    DocumentChunk.objects.bulk_create(rows, batch_size=200)
+    # Preserve the last known-good index until every replacement vector exists.
+    from django.db import transaction
+    with transaction.atomic():
+        DocumentChunk.objects.filter(document_name=document_name).delete()
+        DocumentChunk.objects.bulk_create(rows, batch_size=200)
     return len(rows)
 
 

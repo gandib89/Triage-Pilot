@@ -6,6 +6,7 @@ hardcoded articles below stay as a fallback for when no documents have been
 ingested yet, or when nothing in the index clears the similarity threshold.
 """
 from typing import List, Dict
+from django.conf import settings
 
 from .rag import search_chunks
 
@@ -20,9 +21,9 @@ KB_ARTICLES = [
         "content": """To reset your password:
 1. Go to the login page and click 'Forgot Password'
 2. Enter your registered email address
-3. Check your email for a reset link (check spam folder too)
-4. Click the link and enter your new password
-5. Link expires in 24 hours - request a new one if needed.
+3. Check your email for a 6-digit reset code (check spam folder too)
+4. Enter the code and your new password
+5. Code expires in 10 minutes - request a new one if needed.
 Contact support if you don't receive the email within 5 minutes.""",
         "tags": ["password", "reset", "login", "forgot", "email"]
     },
@@ -324,6 +325,8 @@ def search_knowledge_base(query: str, category: str = None, max_results: int = 3
     chunks = search_chunks(query, category=category, max_results=max_results)
     if chunks:
         return chunks
+    if not settings.ALLOW_STATIC_KB_FALLBACK:
+        return []
     return _search_static_articles(query, category, max_results)
 
 

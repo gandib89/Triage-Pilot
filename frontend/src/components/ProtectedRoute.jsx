@@ -15,7 +15,9 @@ function ProtectedRoute({ children, roles, redirectTo = '/tickets' }) {
     useEffect(() => {
         if (token) return;
         let cancelled = false;
-        refreshAccessToken().finally(() => !cancelled && setRefreshDone(true));
+        refreshAccessToken()
+            .catch(() => null)
+            .finally(() => !cancelled && setRefreshDone(true));
         return () => {
             cancelled = true;
         };

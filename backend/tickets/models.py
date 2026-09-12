@@ -1,13 +1,41 @@
-import random
+import secrets
 import uuid
 from datetime import timedelta
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.contrib.auth.models import User
+from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils import timezone
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
 OTP_LIFETIME = timedelta(minutes=10)
 OTP_RESEND_COOLDOWN = timedelta(seconds=60)
+MAX_CODE_ATTEMPTS = 5
+MAX_KB_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
+def _new_numeric_code() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def _code_digest(user_id: int, code: str, purpose: str) -> str:
+    return salted_hmac(
+        purpose, f"{user_id}:{code}", algorithm='sha256'
+    ).hexdigest()
+
+
+def validate_pdf_upload(upload):
+    """Reject oversized or deceptively named knowledge-base uploads."""
+    if upload.size > MAX_KB_UPLOAD_BYTES:
+        raise ValidationError('PDF uploads must be 10 MB or smaller.')
+    position = upload.tell()
+    try:
+        upload.seek(0)
+        signature = upload.read(5)
+    finally:
+        upload.seek(position)
+    if signature != b'%PDF-':
+        raise ValidationError('Only valid PDF files are accepted.')
 
 
 class Ticket(models.Model):
@@ -34,7 +62,7 @@ class Ticket(models.Model):
     ]
 
     created_by = models.ForeignKey(
-        User, on_delete=models.CASCADE, related_name='tickets',
+        User, on_delete=models.SET_NULL, related_name='tickets',
         null=True, blank=True,
         help_text="The customer who submitted this ticket.")
     subject = models.CharField(max_length=255)
@@ -47,12 +75,17 @@ class Ticket(models.Model):
         max_length=50, choices=STATUS_CHOICES, default='pending')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    deleted_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
     def __str__(self) -> str:
         return str(self.subject) if self.subject else "Untitled Ticket"
 
     class Meta:
         ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status', '-created_at'], name='ticket_status_created_idx'),
+            models.Index(fields=['created_by', '-created_at'], name='ticket_owner_created_idx'),
+        ]
 
 
 class DocumentChunk(models.Model):
@@ -102,7 +135,7 @@ class KnowledgeDocument(models.Model):
     in admin extracts, chunks and embeds the file (tickets/rag.py) into
     DocumentChunk rows — that's what search_knowledge_base actually queries.
     """
-    file = models.FileField(upload_to='kb_documents/')
+    file = models.FileField(upload_to='kb_documents/', validators=[validate_pdf_upload])
     category = models.CharField(
         max_length=50, choices=Ticket.CATEGORY_CHOICES, null=True, blank=True,
         help_text="Optional category filter for retrieval.")
@@ -127,15 +160,22 @@ class TicketMessage(models.Model):
     ticket = models.ForeignKey(
         Ticket, on_delete=models.CASCADE, related_name='messages')
     sender = models.ForeignKey(
-        User, on_delete=models.CASCADE, related_name='ticket_messages')
+        User, on_delete=models.SET_NULL, related_name='ticket_messages',
+        null=True, blank=True)
+    sender_username_snapshot = models.CharField(max_length=150, blank=True, default='')
+    sender_role_snapshot = models.CharField(max_length=10, blank=True, default='customer')
     body = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self) -> str:
-        return f"Message on Ticket #{self.ticket_id} by {self.sender.username}"
+        sender = self.sender_username_snapshot or (self.sender.username if self.sender else 'deleted user')
+        return f"Message on Ticket #{self.ticket_id} by {sender}"
 
     class Meta:
         ordering = ['created_at']
+        indexes = [
+            models.Index(fields=['ticket', 'created_at'], name='message_ticket_created_idx'),
+        ]
 
 
 class UserProfile(models.Model):
@@ -164,9 +204,11 @@ class UserProfile(models.Model):
     # public self-signup (Django admin, shell) default to already-verified —
     # only the public /register/ flow needs the OTP round-trip.
     email_verified = models.BooleanField(default=True)
-    otp_code = models.CharField(max_length=6, null=True, blank=True)
+    # Keyed digest only; the six-digit value exists solely in the email.
+    otp_code = models.CharField(max_length=64, null=True, blank=True)
     otp_expires_at = models.DateTimeField(null=True, blank=True)
     otp_last_sent_at = models.DateTimeField(null=True, blank=True)
+    otp_failed_attempts = models.PositiveSmallIntegerField(default=0)
 
     @property
     def is_staff_role(self) -> bool:
@@ -180,12 +222,14 @@ class UserProfile(models.Model):
         return max(0, int(remaining.total_seconds()))
 
     def generate_otp(self) -> str:
-        code = f"{random.randint(0, 999999):06d}"
+        code = _new_numeric_code()
         now = timezone.now()
-        self.otp_code = code
+        self.otp_code = _code_digest(self.user_id, code, 'tickets.signup-otp')
         self.otp_expires_at = now + OTP_LIFETIME
         self.otp_last_sent_at = now
-        self.save(update_fields=['otp_code', 'otp_expires_at', 'otp_last_sent_at'])
+        self.otp_failed_attempts = 0
+        self.save(update_fields=[
+            'otp_code', 'otp_expires_at', 'otp_last_sent_at', 'otp_failed_attempts'])
         return code
 
     def verify_otp(self, code: str) -> bool:
@@ -193,12 +237,22 @@ class UserProfile(models.Model):
             return False
         if timezone.now() > self.otp_expires_at:
             return False
-        if self.otp_code != code:
+        if self.otp_failed_attempts >= MAX_CODE_ATTEMPTS:
+            return False
+        expected = _code_digest(self.user_id, code, 'tickets.signup-otp')
+        if not constant_time_compare(self.otp_code, expected):
+            self.otp_failed_attempts += 1
+            if self.otp_failed_attempts >= MAX_CODE_ATTEMPTS:
+                self.otp_code = None
+                self.otp_expires_at = None
+            self.save(update_fields=['otp_failed_attempts', 'otp_code', 'otp_expires_at'])
             return False
         self.email_verified = True
         self.otp_code = None
         self.otp_expires_at = None
-        self.save(update_fields=['email_verified', 'otp_code', 'otp_expires_at'])
+        self.otp_failed_attempts = 0
+        self.save(update_fields=[
+            'email_verified', 'otp_code', 'otp_expires_at', 'otp_failed_attempts'])
         return True
 
     def __str__(self) -> str:
@@ -207,6 +261,52 @@ class UserProfile(models.Model):
     class Meta:
         verbose_name = 'User Profile'
         verbose_name_plural = 'User Profiles'
+
+
+class PasswordResetCode(models.Model):
+    """
+    A one-time 6-digit code emailed to reset a password. Kept separate from
+    UserProfile's signup-verification OTP fields — that flow also flips
+    email_verified on success, which a password reset must never do.
+    """
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name='password_reset_codes')
+    code = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+    used = models.BooleanField(default=False)
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    @classmethod
+    def issue(cls, user) -> "PasswordResetCode":
+        raw_code = _new_numeric_code()
+        cls.objects.filter(user=user, used=False).update(used=True)
+        instance = cls.objects.create(
+            user=user,
+            code=_code_digest(user.pk, raw_code, 'tickets.password-reset'),
+            expires_at=timezone.now() + OTP_LIFETIME,
+        )
+        instance.raw_code = raw_code
+        return instance
+
+    def is_valid(self) -> bool:
+        return (not self.used and self.failed_attempts < MAX_CODE_ATTEMPTS
+                and timezone.now() <= self.expires_at)
+
+    def verify(self, raw_code: str) -> bool:
+        if not self.is_valid():
+            return False
+        expected = _code_digest(self.user_id, raw_code, 'tickets.password-reset')
+        if constant_time_compare(self.code, expected):
+            return True
+        self.failed_attempts += 1
+        if self.failed_attempts >= MAX_CODE_ATTEMPTS:
+            self.used = True
+        self.save(update_fields=['failed_attempts', 'used'])
+        return False
+
+    def __str__(self) -> str:
+        return f"Reset code for {self.user.username} (used={self.used})"
 
 
 class TokenFamily(models.Model):
@@ -273,6 +373,10 @@ class DecisionLog(models.Model):
         blank=True,
         help_text="When the human made a decision on this item"
     )
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, related_name='reviewed_decisions',
+        null=True, blank=True,
+        help_text='Support user who recorded the human decision.')
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self) -> str:
@@ -282,4 +386,41 @@ class DecisionLog(models.Model):
         ordering = ['-created_at']
         verbose_name = 'Decision Log'
         verbose_name_plural = 'Decision Logs'
-        
+        indexes = [
+            models.Index(fields=['human_decision', '-created_at'], name='decision_state_created_idx'),
+            models.Index(fields=['ticket', '-created_at'], name='decision_ticket_created_idx'),
+        ]
+
+
+class TriageJob(models.Model):
+    """Durable, lease-based work item consumed by run_triage_worker."""
+
+    STATE_CHOICES = [
+        ('queued', 'Queued'),
+        ('running', 'Running'),
+        ('succeeded', 'Succeeded'),
+        ('failed', 'Failed'),
+        ('cancelled', 'Cancelled'),
+    ]
+
+    decision = models.OneToOneField(
+        DecisionLog, on_delete=models.CASCADE, related_name='triage_job')
+    state = models.CharField(
+        max_length=12, choices=STATE_CHOICES, default='queued', db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    max_attempts = models.PositiveSmallIntegerField(default=3)
+    available_at = models.DateTimeField(default=timezone.now, db_index=True)
+    locked_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    worker_id = models.CharField(max_length=100, blank=True, default='')
+    last_error_code = models.CharField(max_length=64, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['available_at', 'id']
+        indexes = [
+            models.Index(fields=['state', 'available_at'], name='triage_job_ready_idx'),
+        ]
+
+    def __str__(self):
+        return f'Triage job {self.pk} for decision {self.decision_id} ({self.state})'

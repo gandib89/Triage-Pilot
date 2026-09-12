@@ -9,8 +9,8 @@ Most "AI support" demos are a chatbot bolted onto a document index: fast to buil
 The engineering problem underneath that framing is what makes the project interesting:
 
 - **The agent must never be a single point of failure for visibility.** A ticket has to appear in the staff queue the instant it's submitted, whether the LLM call that follows succeeds, times out, or throws — otherwise a flaky model silently drops tickets on the floor. That invariant is enforced structurally (see [Business Logic](#business-logic)) and is the one thing the test suite exists to protect.
-- **The retrieval layer is built to swap storage engines without a rewrite.** It runs today as a pure-Python cosine scan over JSON-encoded vectors in SQLite, but the chunking, normalization, and schema are shaped so the only change needed to move to PostgreSQL + pgvector is a field type and an `ORDER BY`.
-- **A synchronous request can't wait on local LLM inference.** Categorization plus response drafting is two sequential Ollama calls, which can run past a typical request timeout — so triage is dispatched to a background thread and the queue polls for the result.
+- **The retrieval layer is built to swap vector storage without a rewrite.** It runs today as a pure-Python cosine scan over JSON-encoded vectors in PostgreSQL, while the chunking and normalization boundaries are shaped for a later pgvector field and indexed `ORDER BY`.
+- **A synchronous request can't wait on local LLM inference.** Categorization plus response drafting is two sequential Ollama calls, so creation writes a durable database job that a bounded worker leases, retries with backoff, and recovers after restarts.
 
 ## Key Features
 
@@ -20,7 +20,7 @@ The engineering problem underneath that framing is what makes the project intere
 - JWT access/refresh auth with automatic refresh-on-expiry and refresh-token rotation.
 - Ticket submission that never blocks on the AI agent — the ticket is queryable and visible in the staff queue immediately, before triage finishes.
 - LLM-driven triage: category, urgency, and a confidence score; a confidence-threshold safety net that force-escalates ambiguous tickets instead of guessing.
-- RAG knowledge-base search: semantic search over ingested PDFs (chunked, embedded, cosine-ranked), falling back to a keyword-scored static article set when nothing is indexed.
+- RAG knowledge-base search: semantic search over ingested PDFs (chunked, embedded, cosine-ranked). The keyword-scored demo fallback is enabled only in development by default.
 - Agent-drafted replies with cited sources, or an escalation with a stated reason, for staff to approve / edit / reject.
 - Full audit trail per ticket (`DecisionLog`): the agent's reasoning, its proposed action, its sources, the human's decision, and any edit — plus the error, if the agent run failed.
 - Manual re-triage endpoint for tickets whose first run errored.
@@ -30,7 +30,7 @@ The engineering problem underneath that framing is what makes the project intere
 
 **Specified but not built** (see [PRODUCT.md](PRODUCT.md)): a dedicated escalation view, confidence display in the queue UI, search/filter over historical tickets, and a metrics dashboard (deflection rate, time-to-resolution, override rate). None of these are represented in the UI.
 
-**Not implemented**: Docker, CI/CD, deployment configuration, and automated frontend tests (Vitest and Testing Library are installed but no test files exist yet).
+**Production boundary:** Docker/Compose, CI, durable jobs, and frontend tests are implemented. A real launch still requires provider TLS/secrets, approved KB content, monitoring alerts, and a proven backup restore; see [the runbook](docs/PRODUCTION_RUNBOOK.md) and [readiness audit](PRODUCTION_READINESS_AUDIT.md).
 
 ## Tech Stack
 
@@ -44,9 +44,9 @@ The engineering problem underneath that framing is what makes the project intere
 | Backend | django-cors-headers | Cross-origin requests from the Vite dev server |
 | AI / RAG | Ollama (`llama3.2` for reasoning, `mxbai-embed-large` for embeddings) | Local LLM inference and text embedding, no external API key needed |
 | AI / RAG | pypdf | PDF text extraction for KB ingestion |
-| Database | SQLite (dev) | Tickets, decisions, users, and vector chunks (JSON column) |
+| Database | PostgreSQL 16 | Tickets, decisions, users, durable jobs, and vector chunks |
 | Testing | Django `TestCase` + DRF `APIClient`, `unittest.mock` | Backend integration tests |
-| Infrastructure | Gunicorn, WhiteNoise | Present in `requirements.txt` for production-style serving; no deployment config wired up yet |
+| Infrastructure | Docker Compose, Gunicorn, Nginx, PostgreSQL, Redis | Same-origin SPA/API, shared throttling, durable jobs, and production-like single-host deployment |
 
 ## System Architecture
 
@@ -63,11 +63,11 @@ The engineering problem underneath that framing is what makes the project intere
                      │  auth · tickets · queue   │
                      └──┬───────────────┬────────┘
                          │               │
-        creates row,     │               │ background thread
-        returns 201      │               │ (non-blocking)
+        creates row,     │               │ durable leased job
+        returns 201      │               │ (bounded worker)
                          ▼               ▼
               ┌────────────────┐   ┌───────────────────────┐
-              │  SQLite         │   │  Agent pipeline        │
+              │  PostgreSQL     │   │  Agent pipeline        │
               │  Ticket /       │◄──┤  (tickets/agent.py)    │
               │  DecisionLog /  │   │  categorize → search KB │
               │  DocumentChunk  │   │  → draft or escalate    │
@@ -85,9 +85,9 @@ The engineering problem underneath that framing is what makes the project intere
 
 **Django REST API** — a single `tickets` app exposing auth, ticket CRUD, and the decision queue behind DRF permission classes that scope querysets per role.
 
-**Agent pipeline** (`tickets/agent.py`) — two sequential Ollama calls: one to categorize + score confidence, one to draft a reply or escalate using retrieved KB context. Runs on a daemon thread kicked off from the create-ticket request so the HTTP response doesn't wait on inference.
+**Agent pipeline** (`tickets/agent.py`, `tickets/jobs.py`) — two sequential Ollama calls: one to categorize + score confidence, one to draft a reply or escalate using retrieved KB context. A separate worker leases one durable `TriageJob` at a time, providing backpressure, retry/backoff, and stale-lease recovery.
 
-**RAG index** (`tickets/rag.py`, `tickets/knowledge_base.py`) — PDFs uploaded via Django admin are extracted, recursively chunked with heading-aware overlap, embedded, and stored as normalized vectors; search is a Python cosine scan over that table with a static 20-article keyword-scored fallback when the index is empty or nothing scores high enough.
+**RAG index** (`tickets/rag.py`, `tickets/knowledge_base.py`) — validated PDFs uploaded via Django admin are extracted, recursively chunked with heading-aware overlap, embedded, and atomically stored as normalized vectors; search is a Python cosine scan. Static demo articles are not used in production unless explicitly enabled.
 
 ## Project Structure
 
@@ -132,25 +132,24 @@ Triage-Pilot/
 sequenceDiagram
     participant C as Customer (SPA)
     participant API as Django API
-    participant DB as SQLite
-    participant Agent as agent.py (thread)
+    participant DB as PostgreSQL
+    participant Worker as durable triage worker
     participant Ollama as Ollama (local LLM)
 
     C->>API: POST /api/tickets/ {subject, body}
     API->>DB: create Ticket (status=pending)
-    API->>DB: create empty DecisionLog for this ticket
+    API->>DB: atomically create Ticket + DecisionLog + TriageJob
     API-->>C: 201 Created (ticket now visible to staff)
-    API->>Agent: triage_in_background(ticket_id, decision_id)
-    Note over Agent: runs off the request thread
-    Agent->>Ollama: categorize (category, urgency, confidence)
+    Worker->>DB: lease queued job
+    Worker->>Ollama: categorize (category, urgency, confidence)
     alt confidence < 50
-        Agent->>DB: save decision as auto-escalation
+        Worker->>DB: save decision as auto-escalation
     else confident enough
-        Agent->>DB: search_knowledge_base (semantic + fallback)
-        Agent->>Ollama: draft reply or escalate, with KB context
-        Agent->>DB: save reasoning, proposed_action, sources_used
+        Worker->>DB: search approved knowledge base
+        Worker->>Ollama: draft reply or escalate, with KB context
+        Worker->>DB: save reasoning, proposed_action, sources_used
     end
-    Agent->>DB: ticket.status = in_review
+    Worker->>DB: atomically finish ticket + decision + job
 ```
 
 The `DecisionLog` row is created **before** the agent runs, in the same request that creates the ticket. The staff queue is a list of `DecisionLog` rows, so if this were created only on success, a slow, crashed, or Ollama-down triage run would make the ticket invisible to staff with nothing to retry. This ordering is the one behavior [`tickets/tests.py`](backend/tickets/tests.py) is written to protect.
@@ -172,20 +171,20 @@ A resolved ticket keeps a lightweight message thread (`TicketMessage`) — it do
 - **Password hashing**: Argon2id (`tickets.hashers.TriagePilotArgon2PasswordHasher`, `argon2-cffi`) is first in `PASSWORD_HASHERS`, so every new or changed password hashes there; Django's `PBKDF2` hasher stays listed after it so existing users' hashes keep verifying until they next change password. The standard Django validators (similarity, minimum length, common-password, all-numeric) still apply on registration.
 - **Email OTP verification**: `POST /api/verify-otp/` checks the code against a 10-minute expiry window; `POST /api/resend-otp/` reissues one, gated by a 60-second cooldown tracked per-user (`otp_last_sent_at`).
 - **Sign-in is blocked pre-verification**: `CustomTokenObtainPairSerializer` raises a validation error with `code: "email_not_verified"` if `profile.email_verified` is false, even with correct credentials.
-- **JWT via SimpleJWT**: access tokens live 1 hour, refresh tokens 7 days, with `ROTATE_REFRESH_TOKENS` and `BLACKLIST_AFTER_ROTATION` on. The custom serializer embeds `role` in the access token so the frontend can route without an extra API call.
+- **JWT via SimpleJWT**: access tokens live 15 minutes, refresh tokens 7 days, with rotation, blacklisting, and password-change revocation. The custom serializer embeds `role` in the access token so the frontend can route without an extra API call.
 - **Refresh token reuse detection**: rotation + one-shot use is SimpleJWT's blacklist doing its job; `TokenFamily` (`tickets/models.py`) links every `OutstandingToken` to the `family_id` it was issued under at login. If a refresh token is replayed after already being rotated — `CookieTokenRefreshSerializer` sees its jti already blacklisted — every `OutstandingToken` sharing that family gets blacklisted too, not just the replayed one, since the server can no longer tell the legitimate holder from whoever replayed it.
-- **Storage**: the refresh token lives in an httpOnly, `SameSite=Strict` cookie scoped to the `/api/token/` path (`secure` in production, off under `DEBUG` for local http) — never reachable from JS. The access token lives only in memory on the client (`frontend/src/auth.js`'s external store, read by React via `useSyncExternalStore` and by the axios interceptor directly) — never `localStorage`. A page reload loses it by design; `ProtectedRoute` recovers it with a silent `POST /api/token/refresh/` against the cookie, and the axios response interceptor does the same on a live 401.
+- **Storage**: the refresh token lives in an httpOnly, `SameSite=Strict` cookie scoped to `/api/` so refresh and logout can rotate/blacklist it (`secure` in production) — never reachable from JS. The access token lives only in memory on the client, never `localStorage`.
 - **Authorization**: `IsSupportStaff` / `IsAgent` / `IsAdmin` DRF permission classes gate staff-only endpoints; `TicketViewSet.get_queryset` additionally scopes customers to their own tickets at the ORM level, so role checks aren't just a UI concern.
 - **CORS**: `django-cors-headers`, allowlisting `http://localhost:5173` with credentials enabled — a single, explicit dev origin, not a wildcard.
-- **Rate limiting**: `/api/token/` and `/api/register/` carry DRF `AnonRateThrottle` scopes (`login`: 5/min, `register`: 3/min) to blunt credential stuffing and mass signup, distinct from the follow-up-message thread's own limit (3 consecutive customer messages before a staff reply is required).
+- **Rate limiting**: login/account, registration, OTP, reset, refresh, ticket creation, triage retry, and messages have distinct DRF scopes backed by shared Redis in production.
 - **Input validation**: DRF serializers validate all write paths (registration email uniqueness, OTP format, decision payload shape).
 - **Secrets**: `SECRET_KEY` and `DEBUG` are read from the environment (`backend/.env`, loaded via `python-dotenv`) with dev-only fallbacks, so nothing real has to live in `settings.py`.
 
-Known gaps, honestly: there's no CSRF concern in practice since the API is JWT-only and stateless, and the login/register throttle scopes are in-process (DRF's default cache-backed throttle), so they reset per-worker rather than being enforced globally across a multi-process deployment.
+Known gaps are tracked in the [readiness audit](PRODUCTION_READINESS_AUDIT.md); the main remaining gates are operational verification, RAG scale/testing, email outbox durability, and idempotent ticket creation.
 
 ## Database
 
-SQLite for development (`backend/db.sqlite3`), via the Django ORM — no raw SQL in the app. Schema managed through 14 migrations.
+PostgreSQL is the default in development, CI, and Compose. SQLite is retained only as an explicit legacy escape hatch with `USE_SQLITE=True`.
 
 ```mermaid
 erDiagram
@@ -229,7 +228,7 @@ erDiagram
 
 - `UserProfile` is a strict `OneToOne` with `User`, auto-created via a `post_save` signal (`tickets/signals.py`) — every user is guaranteed a profile, no defensive `getattr` needed at the model layer (views still use `getattr(user, 'profile', None)` defensively since a profile could be missing on legacy data).
 - `DocumentChunk` has a `unique_together` on `(document_name, chunk_index)`, and re-ingesting a document deletes its previous chunks first — ingestion is idempotent, not additive.
-- `DecisionLog.triage_error` doubles as a state machine: empty + no `proposed_action` means triage is still running; empty + a `proposed_action` means it's ready for a human; non-empty means the last run failed.
+- `TriageJob.state` explicitly records queued/running/succeeded/failed/cancelled; `DecisionLog.triage_error` is a sanitized terminal-failure message, not the job state machine.
 - `Ticket.created_by` is nullable to tolerate tickets not tied to a user (seed data), but the API always sets it from the authenticated requester.
 - The `embedding` field is a `JSONField`, documented in-model as a deliberate stand-in for a future `pgvector.VectorField` — the normalize-on-write step exists specifically so cosine similarity is a plain dot product today and an `ORDER BY embedding <=> %s` after the swap.
 
@@ -283,7 +282,7 @@ POST /api/decisions/42/decide/
 - **Not found**: DRF's default `404` for an unmatched or out-of-scope object id (a customer requesting another customer's ticket 404s rather than 403s, since `get_queryset` already filters it out).
 - **Conflict-shaped errors**: re-deciding an already-decided ticket, or closing an already-closed one, return `400` with a descriptive `detail` message rather than a generic error.
 - **Rate limiting**: exceeding the follow-up message cap returns `429` with `{"detail": "Please wait for a staff reply before sending more follow-ups."}`.
-- **Agent/inference failures**: caught in `apply_triage`, written to `DecisionLog.triage_error`, and re-raised; the manual retry endpoint (`/tickets/{id}/triage/`) catches that and returns `500` with the error string plus the `decision_log_id` so staff can identify what to retry. Background (first-run) failures are logged server-side (`logger.exception`) and leave the ticket visible in the queue with `triage_error` set, rather than surfacing an HTTP error to anyone.
+- **Agent/inference failures**: detailed errors stay in correlated JSON logs. The job retries with backoff and exposes only a stable sanitized failure after its attempts are exhausted; manual retry queues a new asynchronous attempt and returns `202`.
 
 ## Testing
 
@@ -294,7 +293,7 @@ cd backend
 python manage.py test
 ```
 
-The suite ([`tickets/tests.py`](backend/tickets/tests.py)) covers the visibility invariant described above: a ticket appears in the staff queue immediately on submission, stays there (with its error recorded) if the agent throws, and a retry reuses the existing `DecisionLog` rather than duplicating it.
+The suite covers auth/token recovery, role boundaries, workflow integrity, durable job retry/cancellation, pagination, soft-delete audit preservation, prompt/citation safety, and PDF validation without requiring Ollama.
 
 Also present, run independently and requiring a live Ollama instance (manual/exploratory, not part of the automated suite):
 
@@ -304,7 +303,7 @@ python test_confidence_threshold.py  # exercise the low-confidence auto-escalati
 python test_rag_chunking.py          # offline self-check of the chunking logic — no Ollama needed
 ```
 
-**Frontend** — Vitest and React Testing Library are installed (`frontend/package.json`) but no test files exist yet. Not currently implemented.
+**Frontend** — `npm test`, `npm run lint`, and `npm run build` run locally and in CI. The current unit test protects durable triage-state rendering; browser E2E remains a go-live gate.
 
 ## Local Development
 
@@ -390,18 +389,29 @@ The SPA runs at `http://localhost:5173` and proxies `/api` to `http://127.0.0.1:
 
 ## Docker
 
-Not currently implemented — no `Dockerfile` or `docker-compose.yml` in the repository.
+Copy `.env.example` to `.env`, replace every `change-me` value, then run:
+
+```bash
+docker compose up --build
+```
+
+The stack provisions PostgreSQL, Redis, both Ollama models, a one-shot migration
+job, API, durable triage worker, and the Nginx-served frontend on port 80.
+Application images run as non-root users and exclude local secrets/data.
 
 ## Deployment
 
-Not currently implemented. `gunicorn` and `whitenoise` are present in `requirements.txt`, which suggests production-style serving was anticipated, but there's no deployment configuration, `Procfile`, or CI/CD pipeline in the repository, and `settings.py` still has `DEBUG = True` and a hardcoded `SECRET_KEY` unconditionally.
+Compose is a reproducible single-host baseline. A real deployment must terminate
+TLS at a trusted edge, inject secrets, use encrypted storage/backups, configure
+SMTP and monitoring, and complete the verification gates in
+[`docs/PRODUCTION_RUNBOOK.md`](docs/PRODUCTION_RUNBOOK.md).
 
 ## Engineering Decisions
 
 - **`DecisionLog` is created before triage runs, not after.** The alternative — creating it on success — is simpler, but means a crashed or slow agent makes the ticket invisible to the one queue that's supposed to catch it. The trade-off is a small amount of extra state-machine reasoning (`triage_error` as an implicit status field) in exchange for that invariant.
-- **A background thread, not a task queue, for triage.** Ollama inference takes tens of seconds — long enough to blow a typical request timeout, short enough that a full Celery/RQ setup is more infrastructure than the problem needs. The documented ceiling: if the process dies mid-run, the decision sits unresolved until a human hits retry. That's an accepted trade for local-first, zero-extra-infra development; the code marks the swap-out point explicitly (`tickets/agent.py`).
-- **Vectors as a JSON column with Python cosine, not pgvector, for now.** The project runs on SQLite in development; pgvector needs PostgreSQL. Rather than stand up Postgres just for local dev, the schema and the normalize-on-write step are shaped so the eventual move is a field-type change plus an `ORDER BY`, not a rewrite of `rag.py`.
-- **Static KB articles as a fallback, not a replacement, for the RAG index.** Semantic search is empty until a document is ingested; falling back to keyword-scored hardcoded articles means the agent can draft a plausible answer from day one, and the fallback silently stops mattering once real documents are indexed.
+- **A database-backed worker rather than in-process threads.** `TriageJob` provides one idempotent row per decision, leases, retry/backoff, cancellation, and restart recovery without adding a second task datastore. Redis is reserved for shared throttling.
+- **Vectors remain JSON plus Python cosine for now.** PostgreSQL is already the primary database; moving to pgvector is now a focused field/index/query optimization rather than a database-backend migration.
+- **Static KB articles are development fixtures.** They make a fresh local clone demonstrable, but production defaults to escalation until approved content has been ingested.
 - **Role is embedded in the JWT rather than fetched separately.** One extra claim on token issuance means the frontend can route (`ProtectedRoute`) without an additional round-trip on every page load — at the cost of the claim going stale until the next token refresh if an admin changes a user's role mid-session.
 - **Customer signup requires email verification; staff accounts don't self-register at all.** Support-staff provisioning is inherently a trusted, admin-mediated action (Django admin), so OTP friction is spent only where it matters — the public signup surface.
 
@@ -409,7 +419,7 @@ Not currently implemented. `gunicorn` and `whitenoise` are present in `requireme
 
 Implemented: Argon2id password hashing (PBKDF2 kept for existing hashes), JWT auth with refresh rotation + blacklisting + family-based reuse detection, the refresh token in an httpOnly/SameSite=Strict cookie with the access token kept in-memory client-side only, role-scoped querysets (not just permission checks), explicit CORS allowlist, DRF serializer-level input validation on every write path, login/register throttling on top of the follow-up message rate limit, and `SECRET_KEY`/`DEBUG` read from the environment.
 
-Not implemented / known gaps: no CSRF concern in practice since the API is JWT-only and stateless; login/register throttling is DRF's default in-process cache, so it isn't shared across worker processes in a multi-process deployment; and there's still no general-purpose API rate limiting beyond those two scopes plus the follow-up-message path.
+Production uses a shared Redis cache for auth/write throttles. Refresh/logout cookie operations enforce trusted origins in addition to SameSite, workflow fields are server-owned, PDF uploads are bounded/validated, and model citations are checked against retrieved IDs. Provider-level TLS, secrets, monitoring, and restore proof remain deployment responsibilities.
 
 ## Performance & Scalability
 
@@ -420,19 +430,17 @@ Not implemented / known gaps: no CSRF concern in practice since the API is JWT-o
 
 **Explicitly not scalable yet, by design (documented in-code as such):**
 - KB similarity search is a full Python table scan over every `DocumentChunk` — fine at a few thousand chunks, a real bottleneck beyond that. The fix is a schema migration to PostgreSQL + pgvector with an `ORDER BY … <=>` query, not an algorithm change.
-- Background triage is a raw daemon thread per ticket with no queue, backpressure, or retry-on-crash — acceptable at demo/dev scale, not under concurrent load. The documented next step is Celery or RQ.
-- SQLite itself is a single-writer database; a concurrent multi-user deployment would need PostgreSQL regardless of the vector-search question above.
+- Triage concurrency is explicitly bounded by worker replicas; scale them only after measuring Ollama saturation and queue age.
+- The remaining retrieval bottleneck is the Python full-table vector scan; PostgreSQL removes SQLite's writer ceiling but pgvector is still needed for a large chunk corpus.
 
 ## Future Improvements
 
 Prioritized by what would most change the project's production-readiness, not by size:
 
-1. Move triage off a daemon thread onto a real task queue (Celery/RQ), so a crashed process doesn't strand a decision mid-run.
-2. Migrate `DocumentChunk` embeddings to PostgreSQL + pgvector — the schema is already shaped for it.
-3. Add production settings (`ALLOWED_HOSTS`, a cache-backed throttle so login/register limits hold across worker processes) as a distinct settings module. `SECRET_KEY`/`DEBUG` are already environment-driven.
-4. Extend rate limiting beyond `/api/token/`, `/api/register/`, and the follow-up-message check to the rest of the write-path API.
-5. Build the confidence-signaling and metrics-dashboard surfaces already specified in [PRODUCT.md](PRODUCT.md) but intentionally left unbuilt.
-6. Add a CI pipeline running the existing Django test suite, plus actual frontend tests using the already-installed Vitest/Testing Library setup.
+1. Migrate `DocumentChunk` embeddings to PostgreSQL + pgvector and test RAG failure paths.
+2. Add browser E2E and PostgreSQL/Ollama integration/load tests.
+3. Add ticket idempotency keys and an asynchronous transactional email outbox.
+4. Build the confidence-signaling and metrics-dashboard surfaces specified in [PRODUCT.md](PRODUCT.md).
 
 ## Screenshots / Demo
 

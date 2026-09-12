@@ -16,6 +16,9 @@ export const urgencyTone = { critical: 'danger', high: 'danger', medium: 'amber'
 // in by the agent in the background — so a row in the queue is in one of
 // three states, and only 'ready' can be acted on.
 export const triageState = d =>
-    d.triage_error ? 'failed' : d.proposed_action ? 'ready' : 'running'
+    ['queued', 'running'].includes(d.triage_job_state) ? 'running'
+        : d.triage_job_state === 'failed' || d.triage_error ? 'failed'
+            : d.triage_job_state === 'cancelled' ? 'cancelled'
+            : d.proposed_action ? 'ready' : 'running'
 
-export const triageTone = { failed: 'danger', running: 'amber', ready: 'neutral' }
+export const triageTone = { failed: 'danger', running: 'amber', ready: 'neutral', cancelled: 'neutral' }

@@ -8,6 +8,30 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: ci-only-key-not-for-production
+      DEBUG: "True"
+      DJANGO_LOAD_DOTENV: "False"
+      POSTGRES_DB: triagepilot
+      POSTGRES_USER: triagepilot
+      POSTGRES_PASSWORD: ci-only-password
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_SSLMODE: disable
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+        env:
+          POSTGRES_DB: triagepilot
+          POSTGRES_USER: triagepilot
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U triagepilot -d triagepilot"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,12 +39,15 @@ jobs:
           python-version: "3.13"
       - name: Install dependencies
         working-directory: backend
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt pip-audit
+      - name: Check dependency advisories
+        working-directory: backend
+        run: pip-audit -r requirements.txt
+      - name: Check migration drift
+        working-directory: backend
+        run: python manage.py makemigrations --check --dry-run
       - name: Run tests
         working-directory: backend
-        env:
-          SECRET_KEY: ci-only-key-not-for-production
-          DEBUG: "True"
         run: python manage.py test
 
   frontend:
@@ -38,6 +65,27 @@ jobs:
       - name: Lint
         working-directory: frontend
         run: npm run lint
+      - name: Test
+        working-directory: frontend
+        run: npm test
+      - name: Check dependency advisories
+        working-directory: frontend
+        run: npm audit --audit-level=high
       - name: Build
         working-directory: frontend
         run: npm run build
+
+  containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose and build application images
+        env:
+          SECRET_KEY: ci-only-key-not-for-production
+          POSTGRES_PASSWORD: ci-only-password
+          EMAIL_HOST: smtp.example.invalid
+          EMAIL_HOST_USER: ci-only-user
+          EMAIL_HOST_PASSWORD: ci-only-password
+        run: |
+          docker compose config --quiet
+          docker compose build backend frontend

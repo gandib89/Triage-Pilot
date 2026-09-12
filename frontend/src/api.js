@@ -15,7 +15,10 @@ const api = axios.create({
 // A stale/expired access token sitting in memory must never be attached
 // here — DRF's JWT auth rejects an invalid token before AllowAny is even
 // checked, turning "log in" or "sign up" into a confusing 401.
-const PUBLIC_PATHS = ["/token/", "/token/refresh/", "/register/", "/verify-otp/", "/resend-otp/"];
+const PUBLIC_PATHS = [
+  "/token/", "/token/refresh/", "/register/", "/verify-otp/", "/resend-otp/",
+  "/password-reset/", "/password-reset/confirm/",
+];
 
 const isPublicPath = (url) => PUBLIC_PATHS.some((path) => url?.startsWith(path));
 
