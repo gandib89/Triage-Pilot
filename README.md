@@ -9,7 +9,7 @@ Most "AI support" demos are a chatbot bolted onto a document index: fast to buil
 The engineering problem underneath that framing is what makes the project interesting:
 
 - **The agent must never be a single point of failure for visibility.** A ticket has to appear in the staff queue the instant it's submitted, whether the LLM call that follows succeeds, times out, or throws — otherwise a flaky model silently drops tickets on the floor. That invariant is enforced structurally (see [Business Logic](#business-logic)) and is the one thing the test suite exists to protect.
-- **The retrieval layer is built to swap vector storage without a rewrite.** It runs today as a pure-Python cosine scan over JSON-encoded vectors in PostgreSQL, while the chunking and normalization boundaries are shaped for a later pgvector field and indexed `ORDER BY`.
+- **Retrieval distinguishes missing evidence from infrastructure failure.** PostgreSQL combines exact pgvector distance with indexed full-text search, fuses the rankings, and preserves stable evidence snapshots; an embedder outage is retried instead of masquerading as no match.
 - **A synchronous request can't wait on local LLM inference.** Categorization plus response drafting is two sequential Ollama calls, so creation writes a durable database job that a bounded worker leases, retries with backoff, and recovers after restarts.
 
 ## Key Features
@@ -19,8 +19,8 @@ The engineering problem underneath that framing is what makes the project intere
 - Email OTP verification on signup (6-digit code, 10-minute expiry, 60-second resend cooldown); sign-in is blocked until the email is confirmed.
 - JWT access/refresh auth with automatic refresh-on-expiry and refresh-token rotation.
 - Ticket submission that never blocks on the AI agent — the ticket is queryable and visible in the staff queue immediately, before triage finishes.
-- LLM-driven triage: category, urgency, and a confidence score; a confidence-threshold safety net that force-escalates ambiguous tickets instead of guessing.
-- RAG knowledge-base search: semantic search over ingested PDFs (chunked, embedded, cosine-ranked). The keyword-scored demo fallback is enabled only in development by default.
+- LLM-driven triage: category, urgency, and confidence metadata; uncertain categories still search globally, while critical tickets and evidence-free replies are force-escalated in application code.
+- Hybrid RAG search over ingested PDFs: exact pgvector retrieval plus PostgreSQL full-text search, reciprocal-rank fusion, MMR diversification, and overlap deduplication. The demo fallback is enabled only in development by default.
 - Agent-drafted replies with cited sources, or an escalation with a stated reason, for staff to approve / edit / reject.
 - Full audit trail per ticket (`DecisionLog`): the agent's reasoning, its proposed action, its sources, the human's decision, and any edit — plus the error, if the agent run failed.
 - Manual re-triage endpoint for tickets whose first run errored.
@@ -142,12 +142,14 @@ sequenceDiagram
     API-->>C: 201 Created (ticket now visible to staff)
     Worker->>DB: lease queued job
     Worker->>Ollama: categorize (category, urgency, confidence)
-    alt confidence < 50
-        Worker->>DB: save decision as auto-escalation
-    else confident enough
-        Worker->>DB: search approved knowledge base
+    Worker->>DB: search active approved knowledge base globally (category is a boost)
+    alt retrieval unavailable
+        Worker->>DB: requeue job with backoff
+    else no evidence or critical ticket
+        Worker->>DB: save policy-enforced escalation
+    else evidence available
         Worker->>Ollama: draft reply or escalate, with KB context
-        Worker->>DB: save reasoning, proposed_action, sources_used
+        Worker->>DB: validate citations/claims and snapshot exact evidence
     end
     Worker->>DB: atomically finish ticket + decision + job
 ```
@@ -194,6 +196,7 @@ erDiagram
     Ticket ||--o{ DecisionLog : "has 1+ (retries)"
     Ticket ||--o{ TicketMessage : "follow-up thread"
     KnowledgeDocument ||--o{ DocumentChunk : "ingests into"
+    DecisionLog ||--o{ CitationSnapshot : "retains evidence"
 
     UserProfile {
         string role "customer/staff/admin"
@@ -220,17 +223,18 @@ erDiagram
         string document_name
         int page
         string section
-        json embedding "normalized vector"
+        vector vector_embedding "1024 dimensions"
+        json embedding "temporary migration copy"
     }
 ```
 
 **Notable constraints and design choices**
 
 - `UserProfile` is a strict `OneToOne` with `User`, auto-created via a `post_save` signal (`tickets/signals.py`) — every user is guaranteed a profile, no defensive `getattr` needed at the model layer (views still use `getattr(user, 'profile', None)` defensively since a profile could be missing on legacy data).
-- `DocumentChunk` has a `unique_together` on `(document_name, chunk_index)`, and re-ingesting a document deletes its previous chunks first — ingestion is idempotent, not additive.
+- `DocumentChunk` has a stable source/version/chunk identity and a foreign key to `KnowledgeDocument`; re-ingestion replaces the searchable version only after every new embedding succeeds.
 - `TriageJob.state` explicitly records queued/running/succeeded/failed/cancelled; `DecisionLog.triage_error` is a sanitized terminal-failure message, not the job state machine.
 - `Ticket.created_by` is nullable to tolerate tickets not tied to a user (seed data), but the API always sets it from the authenticated requester.
-- The `embedding` field is a `JSONField`, documented in-model as a deliberate stand-in for a future `pgvector.VectorField` — the normalize-on-write step exists specifically so cosine similarity is a plain dot product today and an `ORDER BY embedding <=> %s` after the swap.
+- `vector_embedding` is the PostgreSQL pgvector read path. The old JSON embedding remains temporarily dual-written so deployment can validate and later remove it without a flag-day migration.
 
 ## API
 
@@ -268,11 +272,11 @@ POST /api/decisions/42/decide/
 ## Business Logic
 
 - **The visibility invariant**: a `DecisionLog` exists for a ticket from the moment it's created, independent of whether the agent ever completes. This is the one rule the backend test suite exists to verify — see [`TriageVisibilityTests`](backend/tickets/tests.py).
-- **Confidence gate**: any categorization under 50% confidence is force-escalated rather than acted on, regardless of what the model proposed next — `categorize_ticket` short-circuits before the drafting call even runs.
+- **Evidence gate**: classification confidence is metadata, not a retrieval switch. The system searches globally with category as a boost, then force-escalates zero evidence, replies without validated citations, malformed decisions, unsupported factual values, and every critical ticket.
 - **Retry is decision-gated, not state-gated**: `POST /tickets/{id}/triage/` refuses to re-run once a human has recorded a decision (`decision.human_decision` is set), so a retry can't silently overwrite a human's call — but it *is* allowed to reuse the same `DecisionLog` row rather than creating a new one, keeping one log per ticket per open decision.
 - **Follow-up reopening is bidirectional**: a staff reply resolves an `in_review` ticket back to `approved`; a customer reply on an `approved` ticket reopens it to `in_review`. The pending-queue filter (`status=pending`) matches both never-decided decisions and this reopened state, so a customer follow-up always resurfaces the ticket for staff.
 - **Deletion is closed-tickets-only**: `perform_destroy` raises `PermissionDenied` for any ticket not already in `closed` status, for either owner or staff.
-- **KB citation discipline**: the drafting prompt explicitly forbids citing an article ID that wasn't in the retrieved context, to keep "sources cited" trustworthy rather than hallucinated.
+- **KB citation discipline**: application code validates every cited ID against the bounded prompt context and stores immutable focused and generation-context snapshots with the document version.
 
 ## Error Handling
 
@@ -410,7 +414,7 @@ SMTP and monitoring, and complete the verification gates in
 
 - **`DecisionLog` is created before triage runs, not after.** The alternative — creating it on success — is simpler, but means a crashed or slow agent makes the ticket invisible to the one queue that's supposed to catch it. The trade-off is a small amount of extra state-machine reasoning (`triage_error` as an implicit status field) in exchange for that invariant.
 - **A database-backed worker rather than in-process threads.** `TriageJob` provides one idempotent row per decision, leases, retry/backoff, cancellation, and restart recovery without adding a second task datastore. Redis is reserved for shared throttling.
-- **Vectors remain JSON plus Python cosine for now.** PostgreSQL is already the primary database; moving to pgvector is now a focused field/index/query optimization rather than a database-backend migration.
+- **Vector migration is compatibility-safe.** PostgreSQL reads exact pgvector distance and indexed full text; JSON vectors are dual-written temporarily for rollback/backfill validation. Approximate HNSW indexing waits for corpus and latency measurements.
 - **Static KB articles are development fixtures.** They make a fresh local clone demonstrable, but production defaults to escalation until approved content has been ingested.
 - **Role is embedded in the JWT rather than fetched separately.** One extra claim on token issuance means the frontend can route (`ProtectedRoute`) without an additional round-trip on every page load — at the cost of the claim going stale until the next token refresh if an admin changes a user's role mid-session.
 - **Customer signup requires email verification; staff accounts don't self-register at all.** Support-staff provisioning is inherently a trusted, admin-mediated action (Django admin), so OTP friction is spent only where it matters — the public signup surface.
@@ -426,19 +430,19 @@ Production uses a shared Redis cache for auth/write throttles. Refresh/logout co
 **Current implementation:**
 - Pagination is on by default for all list endpoints (`PageNumberPagination`, page size 10).
 - Triage runs off the request thread so ticket submission stays fast regardless of LLM latency.
-- Chunk embeddings are stored pre-normalized so similarity search is a dot product, not a full distance recomputation.
+- PostgreSQL retrieves 20 exact pgvector and 20 indexed lexical candidates, then applies reciprocal-rank fusion, MMR, and overlap/section deduplication.
 
-**Explicitly not scalable yet, by design (documented in-code as such):**
-- KB similarity search is a full Python table scan over every `DocumentChunk` — fine at a few thousand chunks, a real bottleneck beyond that. The fix is a schema migration to PostgreSQL + pgvector with an `ORDER BY … <=>` query, not an algorithm change.
+**Explicit scaling boundaries:**
+- Vector search is exact. Add HNSW only when the evaluation corpus and measured production latency justify approximate retrieval.
 - Triage concurrency is explicitly bounded by worker replicas; scale them only after measuring Ollama saturation and queue age.
-- The remaining retrieval bottleneck is the Python full-table vector scan; PostgreSQL removes SQLite's writer ceiling but pgvector is still needed for a large chunk corpus.
+- SQLite keeps a Python compatibility scan for tests and legacy local use; production retrieval requires PostgreSQL.
 
 ## Future Improvements
 
 Prioritized by what would most change the project's production-readiness, not by size:
 
-1. Migrate `DocumentChunk` embeddings to PostgreSQL + pgvector and test RAG failure paths.
-2. Add browser E2E and PostgreSQL/Ollama integration/load tests.
+1. Run and expand the versioned RAG benchmark against approved production documents; tune thresholds and candidate counts from measurements.
+2. Add browser E2E and PostgreSQL/Ollama integration/load tests; evaluate cross-encoder reranking and HNSW only if those measurements justify them.
 3. Add ticket idempotency keys and an asynchronous transactional email outbox.
 4. Build the confidence-signaling and metrics-dashboard surfaces specified in [PRODUCT.md](PRODUCT.md).
 

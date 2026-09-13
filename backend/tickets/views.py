@@ -194,7 +194,8 @@ class PasswordResetConfirmView(generics.GenericAPIView):
 
 
 class TicketViewSet(viewsets.ModelViewSet):
-    queryset = Ticket.objects.filter(deleted_at__isnull=True).prefetch_related('decisions')
+    queryset = Ticket.objects.filter(deleted_at__isnull=True).prefetch_related(
+        'decisions__citation_snapshots')
     serializer_class = TicketSerializer
     permission_classes = [IsAuthenticated]
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
@@ -361,7 +362,7 @@ class TicketViewSet(viewsets.ModelViewSet):
 class DecisionLogViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = DecisionLog.objects.select_related(
         'ticket', 'reviewed_by', 'triage_job').filter(ticket__deleted_at__isnull=True).prefetch_related(
-            'ticket__decisions')
+            'citation_snapshots', 'ticket__decisions__citation_snapshots')
     serializer_class = DecisionLogSerializer
     permission_classes = [IsSupportStaff]
 

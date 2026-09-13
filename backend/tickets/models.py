@@ -6,6 +6,7 @@ from django.db import models
 from django.contrib.auth.models import User
 from django.utils.crypto import constant_time_compare, salted_hmac
 from django.utils import timezone
+from pgvector.django import VectorField
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 
 OTP_LIFETIME = timedelta(minutes=10)
@@ -92,15 +93,26 @@ class DocumentChunk(models.Model):
     """
     A chunk of an ingested knowledge-base document, with its embedding.
 
-    The embedding is stored as a JSON list of floats because the project is on
-    SQLite for now. Vectors are written normalised, so cosine similarity is a
-    dot product; when this table moves to PostgreSQL the column becomes a
-    pgvector VectorField and the Python scan in tickets/rag.py becomes an
-    ORDER BY on the vector distance operator.
+    PostgreSQL reads the fixed-dimension pgvector column with exact cosine
+    ordering. The normalized JSON vector is a temporary compatibility copy for
+    rollback and SQLite tests and can be removed after production validation.
     """
     document_name = models.CharField(
         max_length=255, db_index=True,
         help_text="Source file the chunk came from.")
+    knowledge_document = models.ForeignKey(
+        'KnowledgeDocument', on_delete=models.SET_NULL, related_name='chunks',
+        null=True, blank=True,
+        help_text='Stable uploaded document this indexed chunk belongs to.')
+    source_identifier = models.CharField(
+        max_length=36, blank=True, db_index=True,
+        help_text='Stable identity of the source across document versions.')
+    document_version = models.CharField(
+        max_length=64, blank=True, db_index=True,
+        help_text='SHA-256 of the exact source bytes used for this chunk.')
+    stable_chunk_id = models.CharField(
+        max_length=64, null=True, blank=True, unique=True,
+        help_text='Content/version-derived citation identity.')
     page = models.PositiveIntegerField(
         help_text="1-based page number in the source document.")
     section = models.CharField(
@@ -109,6 +121,9 @@ class DocumentChunk(models.Model):
     chunk_index = models.PositiveIntegerField(
         help_text="Position of the chunk within its document.")
     content = models.TextField()
+    parent_content = models.TextField(
+        blank=True, default='',
+        help_text='Larger section context supplied after focused-chunk retrieval.')
     token_count = models.PositiveIntegerField(
         help_text="Estimated tokens in the chunk (~4 chars per token).")
     category = models.CharField(
@@ -116,7 +131,10 @@ class DocumentChunk(models.Model):
         null=True, blank=True, db_index=True,
         help_text="Optional category filter, matching ticket categories.")
     embedding = models.JSONField(
-        help_text="Normalised embedding vector.")
+        help_text="Legacy normalised embedding vector retained during migration.")
+    vector_embedding = VectorField(
+        dimensions=1024, null=True, blank=True,
+        help_text='Indexed-search vector; reads prefer this PostgreSQL representation.')
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self) -> str:
@@ -136,6 +154,22 @@ class KnowledgeDocument(models.Model):
     DocumentChunk rows — that's what search_knowledge_base actually queries.
     """
     file = models.FileField(upload_to='kb_documents/', validators=[validate_pdf_upload])
+    source_identifier = models.UUIDField(
+        default=uuid.uuid4, unique=True, editable=False,
+        help_text='Stable source identity retained across re-ingestion.')
+    content_hash = models.CharField(max_length=64, blank=True, default='', editable=False)
+    ingestion_status = models.CharField(
+        max_length=16,
+        choices=[('pending', 'Pending'), ('indexed', 'Indexed'),
+                 ('empty', 'No text'), ('failed', 'Failed')],
+        default='pending', editable=False, db_index=True)
+    ingestion_error = models.TextField(blank=True, default='', editable=False)
+    ingested_at = models.DateTimeField(null=True, blank=True, editable=False)
+    is_active = models.BooleanField(
+        default=True, db_index=True,
+        help_text='Inactive policy versions are retained for audit but excluded from retrieval.')
+    effective_from = models.DateTimeField(null=True, blank=True)
+    effective_until = models.DateTimeField(null=True, blank=True)
     category = models.CharField(
         max_length=50, choices=Ticket.CATEGORY_CHOICES, null=True, blank=True,
         help_text="Optional category filter for retrieval.")
@@ -389,6 +423,32 @@ class DecisionLog(models.Model):
         indexes = [
             models.Index(fields=['human_decision', '-created_at'], name='decision_state_created_idx'),
             models.Index(fields=['ticket', '-created_at'], name='decision_ticket_created_idx'),
+        ]
+
+
+class CitationSnapshot(models.Model):
+    """Immutable evidence shown to the model and retained for later review."""
+
+    decision = models.ForeignKey(
+        DecisionLog, on_delete=models.CASCADE, related_name='citation_snapshots')
+    source_identifier = models.CharField(max_length=36)
+    document_version = models.CharField(max_length=64)
+    chunk_identifier = models.CharField(max_length=64)
+    citation_id = models.CharField(max_length=80)
+    title = models.CharField(max_length=512)
+    excerpt = models.TextField()
+    context_excerpt = models.TextField(
+        help_text='Exact bounded evidence context supplied to generation.')
+    page = models.PositiveIntegerField(null=True, blank=True)
+    section = models.CharField(max_length=255, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['decision', 'chunk_identifier'],
+                name='citation_decision_chunk_unique'),
         ]
 
 
