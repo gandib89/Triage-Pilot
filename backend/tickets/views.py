@@ -394,6 +394,16 @@ class DecisionLogViewSet(viewsets.ReadOnlyModelViewSet):
                 raise Conflict('This decision has already been reviewed.')
             if decision_log.triage_error or not decision_log.proposed_action:
                 raise Conflict('Triage must finish successfully before a decision can be recorded.')
+            if not decision_log.reply_drafted:
+                if decision == 'approved':
+                    raise Conflict(
+                        'There is no drafted reply to approve. Choose Edit and '
+                        'write the reply to the customer, or reject.')
+                if (decision == 'edited'
+                        and serializer.validated_data['edited_action'].strip()
+                        == decision_log.proposed_action.strip()):
+                    raise Conflict(
+                        'That is the internal note. Write your own reply to the customer.')
 
             decision_log.human_decision = decision
             decision_log.edited_action = (

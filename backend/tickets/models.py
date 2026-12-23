@@ -372,6 +372,13 @@ class DecisionLog(models.Model):
         help_text="Why the agent made this decision")
     proposed_action = models.TextField(
         help_text="What the agent suggests doing")
+    reply_drafted = models.BooleanField(
+        default=False,
+        help_text=(
+            "proposed_action is a reply drafted for the customer. When off it "
+            "is an internal note (an escalation reason) and is never sent."
+        )
+    )
     human_decision = models.CharField(
         max_length=50,
         choices=[
@@ -412,6 +419,15 @@ class DecisionLog(models.Model):
         null=True, blank=True,
         help_text='Support user who recorded the human decision.')
     created_at = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def customer_reply(self):
+        """The only text from this row a customer may see, or None."""
+        if self.human_decision == 'edited':
+            return self.edited_action
+        if self.human_decision == 'approved' and self.reply_drafted:
+            return self.proposed_action
+        return None
 
     def __str__(self) -> str:
         return f"Decision for Ticket #{self.ticket.id}"

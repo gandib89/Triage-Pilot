@@ -115,8 +115,7 @@ class TicketSerializer(serializers.ModelSerializer):
         """The customer-facing reply, once staff has approved or edited one.
         None for a rejected decision — nothing was sent to the customer."""
         decisions = [
-            item for item in obj.decisions.all()
-            if item.human_decision in ('approved', 'edited')
+            item for item in obj.decisions.all() if item.customer_reply
         ]
         decision = max(
             decisions,
@@ -126,7 +125,7 @@ class TicketSerializer(serializers.ModelSerializer):
         if not decision:
             return None
         return {
-            'reply': decision.edited_action or decision.proposed_action,
+            'reply': decision.customer_reply,
             'sources': decision.sources_used,
             'source_details': citation_details(
                 decision.sources_used, decision.citation_snapshots.all()),
@@ -171,7 +170,7 @@ class DecisionLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = DecisionLog
         fields = ['id', 'ticket', 'agent_reasoning', 'proposed_action',
-                  'human_decision', 'sources_used', 'edited_action',
+                  'reply_drafted', 'human_decision', 'sources_used', 'edited_action',
                   'source_details',
                   'triage_error', 'triage_job_state', 'reviewed_by_username',
                   'decided_at', 'created_at']

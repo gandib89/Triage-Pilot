@@ -5,8 +5,10 @@ DecisionLogs, so that means the row exists from creation, independently of
 inference.
 """
 import re
+from importlib import import_module
 from unittest.mock import patch
 
+from django.apps import apps
 from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import cache
@@ -370,6 +372,7 @@ class WorkflowIntegrityTests(TestCase):
             ticket=self.ticket,
             agent_reasoning='Duplicate charge.',
             proposed_action='We will investigate the duplicate charge.',
+            reply_drafted=True,
         )
         TriageJob.objects.create(decision=self.decision, state='succeeded', attempts=1)
 
@@ -835,3 +838,100 @@ class RagEvaluationTests(TestCase):
             'You can request a refund within 30 days.')
         self.assertFalse(scores['answer_supported'])
         self.assertFalse(scores['citation_correctness'])
+
+
+class EscalationNeverReachesCustomerTests(TestCase):
+    """An escalation reason is internal. It must not become the customer's reply."""
+
+    def setUp(self):
+        self.customer = User.objects.create_user('esc-cust', password='pw')
+        staff = User.objects.create_user('esc-staff', password='pw')
+        staff.profile.role = 'staff'
+        staff.profile.save(update_fields=['role'])
+        self.as_customer = APIClient()
+        self.as_customer.force_authenticate(self.customer)
+        self.as_staff = APIClient()
+        self.as_staff.force_authenticate(staff)
+
+    def escalated(self):
+        """Submit a ticket and let the real agent escalate it (no KB evidence)."""
+        res = self.as_customer.post(
+            '/api/tickets/', {'subject': 'hi', 'body': 'the app is broken'})
+        categorization = (
+            '{"category": "technical", "urgency": "low", '
+            '"confidence": 20, "reasoning": "unclear"}')
+        with patch('tickets.agent.call_ollama', return_value=categorization), \
+                patch('tickets.agent.search_knowledge_base', return_value=[]):
+            self.assertTrue(execute_job(claim_next_job('test-worker').pk))
+        return DecisionLog.objects.get(ticket_id=res.data['id'])
+
+    def decide(self, log, **payload):
+        return self.as_staff.post(f'/api/decisions/{log.pk}/decide/', payload)
+
+    def resolution(self, decision):
+        return self.as_customer.get(
+            f'/api/tickets/{decision.ticket_id}/').data['resolution']
+
+    def test_approving_an_escalation_is_refused(self):
+        decision = self.escalated()
+        res = self.decide(decision, decision='approved')
+        self.assertEqual(res.status_code, 409)
+        self.assertIn('Edit', res.data['detail'])
+        self.assertIsNone(self.resolution(decision))
+
+    def test_staff_can_answer_an_escalation_with_their_own_reply(self):
+        decision = self.escalated()
+        res = self.decide(decision, decision='edited', edited_action='Please reinstall.')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(self.resolution(decision)['reply'], 'Please reinstall.')
+
+    def test_saving_the_unchanged_reason_as_a_reply_is_refused(self):
+        decision = self.escalated()
+        res = self.decide(
+            decision, decision='edited', edited_action=decision.proposed_action)
+        self.assertEqual(res.status_code, 409)
+        self.assertIsNone(self.resolution(decision))
+
+    def test_draft_attached_to_an_escalation_is_not_approvable(self):
+        """The citation and factual-value checks only run on action=reply."""
+        res = self.as_customer.post(
+            '/api/tickets/', {'subject': 'hi', 'body': 'the app is broken'})
+        decision = DecisionLog.objects.get(ticket_id=res.data['id'])
+        fake = {
+            'category': 'billing', 'urgency': 'low', 'reasoning': 'r',
+            'action': 'escalate', 'drafted_response': 'Unchecked text.',
+            'escalation_reason': 'Needs a human.', 'sources_cited': [],
+        }
+        with patch('tickets.agent.categorize_ticket', return_value=fake):
+            apply_triage(decision.ticket, decision)
+        decision.refresh_from_db()
+        self.assertEqual(decision.proposed_action, 'Needs a human.')
+        self.assertEqual(self.decide(decision, decision='approved').status_code, 409)
+
+    def test_already_approved_reason_stored_before_the_fix_is_hidden(self):
+        decision = self.escalated()
+        DecisionLog.objects.filter(pk=decision.pk).update(human_decision='approved')
+        self.assertIsNone(self.resolution(decision))
+
+    def test_migration_keeps_only_approved_replies_that_cite_their_source(self):
+        def approved(text, sources, human_decision='approved'):
+            ticket = Ticket.objects.create(subject='s', body='b')
+            return DecisionLog.objects.create(
+                ticket=ticket, proposed_action=text, sources_used=sources,
+                human_decision=human_decision)
+
+        reply = approved('According to [KB001], reset it.', ['KB001'])
+        hidden = [
+            approved('Low confidence (20%) in categorization. Requires human review.', []),
+            approved('The KB is only loosely related.', ['KB001']),
+            approved('Could not parse agent response: [KB001]', ['KB001']),
+            approved('According to [KB001], reset it.', ['KB001'], None),
+        ]
+        migration = import_module('tickets.migrations.0024_decisionlog_reply_drafted')
+        migration.mark_drafted_replies(apps, None)
+
+        reply.refresh_from_db()
+        self.assertTrue(reply.reply_drafted)
+        for row in hidden:
+            row.refresh_from_db()
+            self.assertFalse(row.reply_drafted, row.proposed_action)

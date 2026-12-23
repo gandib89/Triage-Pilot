@@ -27,6 +27,10 @@ function Quote({ children, tone = 'neutral' }) {
     )
 }
 
+// An escalation has no drafted reply: its proposed_action is an internal note,
+// so staff start from a blank reply instead of editing that note.
+const draftOf = d => d.reply_drafted ? d.proposed_action : ''
+
 function DecisionDetail() {
     const { id } = useParams()
     const navigate = useNavigate()
@@ -44,7 +48,7 @@ function DecisionDetail() {
         .get(`/decisions/${id}/`)
         .then(res => {
             setDecision(res.data)
-            setEditedText(res.data.proposed_action)
+            setEditedText(draftOf(res.data))
         })
         .catch(err => setError(err.message))
         .finally(() => setIsLoading(false)), [id])
@@ -88,7 +92,8 @@ function DecisionDetail() {
                 : `${label}. The customer can now see the response.`
             navigate('/triage', { state: { notice: { decisionId: id, message } } })
         } catch (err) {
-            setError(err.response?.data ? JSON.stringify(err.response.data) : err.message)
+            setError(err.response?.data?.detail
+                || (err.response?.data ? JSON.stringify(err.response.data) : err.message))
         } finally {
             setIsSubmitting(false)
         }
@@ -114,7 +119,7 @@ function DecisionDetail() {
             if (isEditing) {
                 if (event.key === 'Escape') {
                     setIsEditing(false)
-                    setEditedText(decision.proposed_action)
+                    setEditedText(draftOf(decision))
                 }
                 return
             }
@@ -218,14 +223,21 @@ function DecisionDetail() {
                                 <Quote>{decision.agent_reasoning}</Quote>
                             </Block>
 
-                            <Block label={isEditing ? 'Proposed action — editing' : 'Proposed action'}>
+                            <Block label={!decision.reply_drafted && !decision.edited_action
+                                ? 'Escalation note — internal, never sent to the customer'
+                                : isEditing ? 'Proposed action — editing' : 'Proposed action'}>
                                 {isEditing ? (
-                                    <textarea
-                                        value={editedText}
-                                        onChange={e => setEditedText(e.target.value)}
-                                        rows={10}
-                                        className={`${fieldClass} resize-y p-5 leading-relaxed`}
-                                    />
+                                    <>
+                                        {!decision.reply_drafted && <Quote>{decision.proposed_action}</Quote>}
+                                        <textarea
+                                            aria-label="Reply to the customer"
+                                            placeholder="Write the reply to the customer"
+                                            value={editedText}
+                                            onChange={e => setEditedText(e.target.value)}
+                                            rows={10}
+                                            className={`${fieldClass} mt-3 resize-y p-5 leading-relaxed`}
+                                        />
+                                    </>
                                 ) : (
                                     <Quote tone="accent">{decision.edited_action || decision.proposed_action}</Quote>
                                 )}
@@ -292,7 +304,11 @@ function DecisionDetail() {
                                     icon={Check}
                                     disabled={isSubmitting}
                                     loading={isSubmitting}
-                                    onClick={() => setPendingDecision('edited')}
+                                    onClick={() => {
+                                        if (!editedText.trim()) return setError('Write the reply to the customer first.')
+                                        setError(null)
+                                        setPendingDecision('edited')
+                                    }}
                                 >
                                     Save &amp; approve
                                 </Button>
@@ -300,7 +316,7 @@ function DecisionDetail() {
                                     variant="ghost"
                                     icon={X}
                                     disabled={isSubmitting}
-                                    onClick={() => { setIsEditing(false); setEditedText(decision.proposed_action) }}
+                                    onClick={() => { setIsEditing(false); setEditedText(draftOf(decision)) }}
                                 >
                                     Cancel
                                 </Button>
@@ -308,14 +324,16 @@ function DecisionDetail() {
                         ) : (
                             <>
                                 <span className="hidden px-3 text-xs text-ink-faint lg:inline">Human decision</span>
-                                <Button
-                                    icon={Check}
-                                    disabled={isSubmitting}
-                                    loading={isSubmitting}
-                                    onClick={() => setPendingDecision('approved')}
-                                >
-                                    Approve
-                                </Button>
+                                {decision.reply_drafted && (
+                                    <Button
+                                        icon={Check}
+                                        disabled={isSubmitting}
+                                        loading={isSubmitting}
+                                        onClick={() => setPendingDecision('approved')}
+                                    >
+                                        Approve
+                                    </Button>
+                                )}
                                 <Button variant="ghost" icon={Pencil} disabled={isSubmitting} onClick={() => setIsEditing(true)}>
                                     Edit
                                 </Button>

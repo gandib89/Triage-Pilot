@@ -90,7 +90,9 @@ class Command(BaseCommand):
             DecisionLog.objects.create(
                 ticket=ticket,
                 agent_reasoning=result['reasoning'],
-                proposed_action=result['drafted_response'] or result['escalation_reason'],
+                proposed_action=(result['drafted_response'] if result['action'] == 'reply'
+                                 else result['escalation_reason']),
+                reply_drafted=result['action'] == 'reply',
                 sources_used=result['sources_cited']
             )
 

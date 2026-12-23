@@ -466,12 +466,15 @@ def apply_triage(ticket, decision) -> dict:
         locked_ticket.save(update_fields=['category', 'urgency', 'status', 'updated_at'])
 
         locked_decision.agent_reasoning = result['reasoning']
+        locked_decision.reply_drafted = result['action'] == 'reply'
         locked_decision.proposed_action = (
-            result['drafted_response'] or result['escalation_reason'])
+            result['drafted_response'] if locked_decision.reply_drafted
+            else result['escalation_reason'])
         locked_decision.sources_used = result['sources_cited']
         locked_decision.triage_error = ''
         locked_decision.save(update_fields=[
-            'agent_reasoning', 'proposed_action', 'sources_used', 'triage_error'])
+            'agent_reasoning', 'proposed_action', 'reply_drafted',
+            'sources_used', 'triage_error'])
         CitationSnapshot.objects.filter(decision=locked_decision).delete()
         CitationSnapshot.objects.bulk_create([
             CitationSnapshot(decision=locked_decision, **snapshot)
