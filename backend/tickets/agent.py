@@ -442,14 +442,9 @@ def apply_triage(ticket, decision) -> dict:
     success, a failed or interrupted run would leave the ticket invisible to
     staff with nothing to retry.
     """
-    try:
-        result = categorize_ticket(ticket)
-    except Exception:
-        # Detailed external/model errors stay in protected logs. The database
-        # and staff-facing API receive a stable, non-sensitive message.
-        decision.triage_error = 'Triage failed. The job will retry automatically.'
-        decision.save(update_fields=['triage_error'])
-        raise
+    # A failure propagates to the job runner, which knows whether another
+    # attempt is coming and words the staff-facing message accordingly.
+    result = categorize_ticket(ticket)
 
     with transaction.atomic():
         from .models import CitationSnapshot, DecisionLog, Ticket

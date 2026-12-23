@@ -20,7 +20,7 @@ from rest_framework.test import APIClient
 from .serializers import DecisionLogSerializer
 
 from .agent import apply_triage, categorize_ticket
-from .jobs import claim_next_job, execute_job
+from .jobs import TRIAGE_FAILED, claim_next_job, execute_job
 from .evaluation import EvaluationCase, score_answer, score_retrieval
 from .knowledge_base import search_knowledge_base
 from .rag import (
@@ -71,11 +71,6 @@ class TriageVisibilityTests(TestCase):
             with self.assertRaises(Exception):
                 apply_triage(ticket, decision)
 
-        decision.refresh_from_db()
-        self.assertEqual(
-            decision.triage_error,
-            'Triage failed. The job will retry automatically.',
-        )
         self.assertIn(ticket.pk, self.pending_ticket_ids())
 
     def test_retry_fills_in_the_existing_row_rather_than_adding_one(self):
@@ -935,3 +930,36 @@ class EscalationNeverReachesCustomerTests(TestCase):
         for row in hidden:
             row.refresh_from_db()
             self.assertFalse(row.reply_drafted, row.proposed_action)
+
+
+class TriageFailureMessageTests(TestCase):
+    def setUp(self):
+        ticket = Ticket.objects.create(subject='hi', body='the app is broken')
+        self.decision = DecisionLog.objects.create(ticket=ticket)
+        self.job = TriageJob.objects.create(decision=self.decision, max_attempts=2)
+
+    def fail_one_attempt(self):
+        TriageJob.objects.filter(pk=self.job.pk).update(available_at=timezone.now())
+        with patch('tickets.agent.categorize_ticket', side_effect=Exception('down')):
+            self.assertFalse(execute_job(claim_next_job('test-worker').pk))
+        self.job.refresh_from_db()
+        self.decision.refresh_from_db()
+
+    def test_a_retry_is_promised_only_while_one_is_coming(self):
+        self.fail_one_attempt()
+        self.assertEqual(self.job.state, 'queued')
+        self.assertEqual(self.decision.triage_error, '')
+
+        self.fail_one_attempt()
+        self.assertEqual(self.job.state, 'failed')
+        self.assertNotIn('retry', self.decision.triage_error)
+        self.assertEqual(self.decision.triage_error, TRIAGE_FAILED)
+
+    def test_migration_rewrites_the_stale_promise_on_failed_jobs(self):
+        stale = 'Triage failed. The job will retry automatically.'
+        DecisionLog.objects.filter(pk=self.decision.pk).update(triage_error=stale)
+        TriageJob.objects.filter(pk=self.job.pk).update(state='failed')
+        migration = import_module('tickets.migrations.0025_correct_stale_retry_message')
+        migration.correct_message(apps, None)
+        self.decision.refresh_from_db()
+        self.assertEqual(self.decision.triage_error, TRIAGE_FAILED)

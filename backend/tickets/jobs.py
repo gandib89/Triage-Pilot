@@ -13,6 +13,11 @@ from .models import DecisionLog, TriageJob
 
 logger = logging.getLogger(__name__)
 LEASE = timedelta(minutes=5)
+# Detailed external/model errors stay in protected logs. The database and
+# staff-facing API receive a stable, non-sensitive message.
+TRIAGE_FAILED = (
+    'Triage failed after the last automatic attempt. '
+    'A person must handle this ticket or rerun triage.')
 
 
 def default_worker_id() -> str:
@@ -89,9 +94,13 @@ def execute_job(job_id: int) -> bool:
             if locked.attempts < locked.max_attempts:
                 locked.state = 'queued'
                 locked.available_at = timezone.now() + timedelta(seconds=2 ** locked.attempts * 5)
-                DecisionLog.objects.filter(pk=locked.decision_id).update(triage_error='')
+                message = ''
             else:
                 locked.state = 'failed'
+                message = TRIAGE_FAILED
+            DecisionLog.objects.filter(
+                pk=locked.decision_id, human_decision__isnull=True,
+            ).update(triage_error=message)
             locked.locked_at = None
             locked.worker_id = ''
             locked.last_error_code = 'triage_execution_failed'
