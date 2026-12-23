@@ -20,7 +20,7 @@ from rest_framework.test import APIClient
 from .serializers import DecisionLogSerializer
 
 from .agent import apply_triage, categorize_ticket
-from .jobs import TRIAGE_FAILED, claim_next_job, execute_job
+from .jobs import LEASE, TRIAGE_FAILED, claim_next_job, execute_job
 from .evaluation import EvaluationCase, score_answer, score_retrieval
 from .knowledge_base import search_knowledge_base
 from .rag import (
@@ -963,3 +963,38 @@ class TriageFailureMessageTests(TestCase):
         migration.correct_message(apps, None)
         self.decision.refresh_from_db()
         self.assertEqual(self.decision.triage_error, TRIAGE_FAILED)
+
+
+class ExhaustedLeaseTests(TestCase):
+    """The worker dies on the last attempt, so nothing ever finishes the job."""
+
+    def setUp(self):
+        self.ticket = Ticket.objects.create(subject='hi', body='the app is broken')
+        self.decision = DecisionLog.objects.create(ticket=self.ticket)
+        self.job = TriageJob.objects.create(
+            decision=self.decision, state='running', attempts=3,
+            worker_id='dead-worker', locked_at=timezone.now() - LEASE * 2)
+
+    def test_expired_last_attempt_becomes_failed_and_can_be_rerun(self):
+        self.assertIsNone(claim_next_job('test-worker'))
+        self.job.refresh_from_db()
+        self.decision.refresh_from_db()
+        self.assertEqual(self.job.state, 'failed')
+        self.assertIsNone(self.job.locked_at)
+        self.assertEqual(self.job.worker_id, '')
+        self.assertEqual(self.decision.triage_error, TRIAGE_FAILED)
+
+        staff = User.objects.create_user('lease-staff', password='pw')
+        staff.profile.role = 'staff'
+        staff.profile.save(update_fields=['role'])
+        client = APIClient()
+        client.force_authenticate(staff)
+        res = client.post(f'/api/tickets/{self.ticket.pk}/triage/')
+        self.assertEqual(res.status_code, 202)
+        self.assertEqual(claim_next_job('test-worker').pk, self.job.pk)
+
+    def test_live_last_attempt_is_left_alone(self):
+        TriageJob.objects.filter(pk=self.job.pk).update(locked_at=timezone.now())
+        self.assertIsNone(claim_next_job('test-worker'))
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.state, 'running')

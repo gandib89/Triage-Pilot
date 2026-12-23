@@ -53,8 +53,10 @@ def claim_next_job(worker_id: str) -> TriageJob | None:
     now = timezone.now()
     with transaction.atomic():
         stale = TriageJob.objects.select_for_update().filter(
-            state='running', locked_at__lt=now - LEASE, attempts__lt=F('max_attempts'))
-        stale.update(
+            state='running', locked_at__lt=now - LEASE)
+        for dead in stale.filter(attempts__gte=F('max_attempts')):
+            _record_failure(dead, 'worker_lease_expired')
+        stale.filter(attempts__lt=F('max_attempts')).update(
             state='queued', available_at=now, locked_at=None, worker_id='',
             last_error_code='worker_lease_expired')
 
@@ -91,22 +93,7 @@ def execute_job(job_id: int) -> bool:
             job.pk, job.decision_id, job.attempts)
         with transaction.atomic():
             locked = TriageJob.objects.select_for_update().get(pk=job_id)
-            if locked.attempts < locked.max_attempts:
-                locked.state = 'queued'
-                locked.available_at = timezone.now() + timedelta(seconds=2 ** locked.attempts * 5)
-                message = ''
-            else:
-                locked.state = 'failed'
-                message = TRIAGE_FAILED
-            DecisionLog.objects.filter(
-                pk=locked.decision_id, human_decision__isnull=True,
-            ).update(triage_error=message)
-            locked.locked_at = None
-            locked.worker_id = ''
-            locked.last_error_code = 'triage_execution_failed'
-            locked.save(update_fields=[
-                'state', 'available_at', 'locked_at', 'worker_id',
-                'last_error_code', 'updated_at'])
+            _record_failure(locked, 'triage_execution_failed')
         return False
 
     if result.get('cancelled'):
@@ -122,6 +109,29 @@ def execute_job(job_id: int) -> bool:
         locked.save(update_fields=[
             'state', 'locked_at', 'worker_id', 'last_error_code', 'updated_at'])
     return True
+
+
+def _record_failure(job: TriageJob, error_code: str) -> None:
+    """Requeue a failed attempt, or fail the job once none are left.
+
+    The caller holds the row lock on `job`.
+    """
+    if job.attempts < job.max_attempts:
+        job.state = 'queued'
+        job.available_at = timezone.now() + timedelta(seconds=2 ** job.attempts * 5)
+        message = ''
+    else:
+        job.state = 'failed'
+        message = TRIAGE_FAILED
+    DecisionLog.objects.filter(
+        pk=job.decision_id, human_decision__isnull=True,
+    ).update(triage_error=message)
+    job.locked_at = None
+    job.worker_id = ''
+    job.last_error_code = error_code
+    job.save(update_fields=[
+        'state', 'available_at', 'locked_at', 'worker_id',
+        'last_error_code', 'updated_at'])
 
 
 def _finish_cancelled(job_id: int) -> None:
