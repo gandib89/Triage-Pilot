@@ -19,7 +19,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from .serializers import DecisionLogSerializer
 
-from .agent import apply_triage, categorize_ticket
+from .agent import apply_triage, build_decision_prompt, categorize_ticket
 from .jobs import LEASE, TRIAGE_FAILED, claim_next_job, execute_job
 from .evaluation import EvaluationCase, score_answer, score_retrieval
 from .knowledge_base import search_knowledge_base
@@ -998,3 +998,12 @@ class ExhaustedLeaseTests(TestCase):
         self.assertIsNone(claim_next_job('test-worker'))
         self.job.refresh_from_db()
         self.assertEqual(self.job.state, 'running')
+
+
+class DraftPromptContactTests(TestCase):
+    def test_prompt_offers_no_contact_address_of_its_own(self):
+        ticket = Ticket(subject='Reset', body='I cannot reset my password.')
+        article = {'id': 'KB001', 'title': 'Reset', 'content': 'Use the reset link.',
+                   'relevance_score': 0.9}
+        prompt = build_decision_prompt(ticket, 'account', 'low', [article])
+        self.assertNotRegex(prompt, r'[\w.+-]+@[\w-]+\.\w+')

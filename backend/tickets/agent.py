@@ -171,7 +171,7 @@ Drafted Response Guidelines (if action is "reply"):
 - Cite the exact article ID shown in brackets above, e.g. "According to [{example_id}]..." — never invent an ID that isn't listed above
 - Provide clear, actionable steps
 - Keep under 150 words
-- Include contact info if needed: support@company.com
+- Do not invent contact details; give an email, phone number or link only if it appears in the articles
 
 IMPORTANT: Only cite KB articles that are directly relevant (high relevance score). Don't cite articles just because they're listed.
 
