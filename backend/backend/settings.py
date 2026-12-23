@@ -300,6 +300,10 @@ ALLOW_STATIC_KB_FALLBACK = (
         'ALLOW_STATIC_KB_FALLBACK', 'True' if DEBUG else 'False'
     ).lower() == 'true'
 )
+RAG_CHAT_CONTEXT_TOKENS = int(os.environ.get('RAG_CHAT_CONTEXT_TOKENS', '6000'))
+RAG_RESPONSE_RESERVED_TOKENS = int(
+    os.environ.get('RAG_RESPONSE_RESERVED_TOKENS', '500'))
+RAG_EMBED_MAX_TOKENS = int(os.environ.get('RAG_EMBED_MAX_TOKENS', '512'))
 
 # Structured JSON logging to stdout; the request-id filter correlates API logs
 # without placing ticket contents or credentials in the event envelope.

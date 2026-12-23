@@ -1,0 +1,52 @@
+{"id":"password-direct","question":"How do I reset my forgotten password?","expected_sources":["KB001"],"answerable":true,"category":"account","tags":["direct","category-mismatch"]}
+{"id":"password-paraphrase","question":"I cannot remember my sign-in secret; how can I regain access?","expected_sources":["KB001"],"answerable":true,"category":"account","tags":["paraphrase"]}
+{"id":"2fa-direct","question":"My 2FA code never arrives.","expected_sources":["KB002"],"answerable":true,"category":"technical","tags":["direct"]}
+{"id":"2fa-exact","question":"Authenticator code is rejected after 30 seconds.","expected_sources":["KB002"],"answerable":true,"category":"account","tags":["exact-value","category-mismatch"]}
+{"id":"refund-direct","question":"Can I get a refund for my annual plan?","expected_sources":["KB003"],"answerable":true,"category":"billing","tags":["direct"]}
+{"id":"refund-paraphrase","question":"I was charged twice and want the extra payment reversed.","expected_sources":["KB003"],"answerable":true,"category":"general","tags":["paraphrase","category-mismatch"]}
+{"id":"locked-direct","question":"My account is locked after failed logins.","expected_sources":["KB004"],"answerable":true,"category":"account","tags":["direct"]}
+{"id":"locked-exact","question":"What happens after 5 failed login attempts?","expected_sources":["KB004"],"answerable":true,"category":"technical","tags":["exact-value"]}
+{"id":"export-direct","question":"Where can I export my data?","expected_sources":["KB005"],"answerable":true,"category":"general","tags":["direct"]}
+{"id":"export-expiry","question":"How long does the data download link remain valid?","expected_sources":["KB005"],"answerable":true,"category":"account","tags":["paraphrase"]}
+{"id":"delete-direct","question":"How do I permanently delete my account?","expected_sources":["KB006"],"answerable":true,"category":"account","tags":["direct"]}
+{"id":"delete-subscription","question":"Must I cancel my subscription before closing my profile?","expected_sources":["KB006","KB011"],"answerable":true,"category":"billing","tags":["multi-passage"]}
+{"id":"slack-direct","question":"How do I connect Slack?","expected_sources":["KB007"],"answerable":true,"category":"general","tags":["direct"]}
+{"id":"slack-paraphrase","question":"Can alerts be delivered to a workspace channel?","expected_sources":["KB007"],"answerable":true,"category":"technical","tags":["paraphrase"]}
+{"id":"rate-free","question":"What is the API request limit on Free?","expected_sources":["KB008"],"answerable":true,"category":"technical","tags":["exact-plan"]}
+{"id":"rate-enterprise","question":"Is the Enterprise API quota unlimited?","expected_sources":["KB008","KB014"],"answerable":true,"category":"billing","tags":["multi-passage","exact-plan"]}
+{"id":"phishing-direct","question":"I received a suspicious email asking for my password.","expected_sources":["KB009"],"answerable":true,"category":"technical","tags":["security"]}
+{"id":"phishing-domain","question":"Which sender domain is official?","expected_sources":["KB009"],"answerable":true,"category":"general","tags":["exact-identifier"]}
+{"id":"ownership-direct","question":"How do I transfer account ownership?","expected_sources":["KB010"],"answerable":true,"category":"account","tags":["direct"]}
+{"id":"ownership-billing","question":"What happens to billing when a company account changes owner?","expected_sources":["KB010"],"answerable":true,"category":"billing","tags":["paraphrase"]}
+{"id":"plan-upgrade","question":"When does a plan upgrade take effect?","expected_sources":["KB011"],"answerable":true,"category":"billing","tags":["direct"]}
+{"id":"plan-downgrade","question":"Will a downgrade happen immediately or after my term?","expected_sources":["KB011"],"answerable":true,"category":"general","tags":["paraphrase"]}
+{"id":"mobile-crash","question":"The Android app crashes on startup.","expected_sources":["KB012"],"answerable":true,"category":"technical","tags":["direct"]}
+{"id":"mobile-version","question":"Does the mobile app support Android 9?","expected_sources":["KB012"],"answerable":true,"category":"technical","tags":["exact-version"]}
+{"id":"billing-address","question":"Where do I change my billing address?","expected_sources":["KB013"],"answerable":true,"category":"billing","tags":["direct"]}
+{"id":"vat-id","question":"I need to update the VAT number on an invoice.","expected_sources":["KB013"],"answerable":true,"category":"account","tags":["exact-term","category-mismatch"]}
+{"id":"enterprise-features","question":"What features are included with Enterprise?","expected_sources":["KB014"],"answerable":true,"category":"general","tags":["plan-name"]}
+{"id":"enterprise-pricing","question":"Where can I get an Enterprise price quote?","expected_sources":["KB014"],"answerable":true,"category":"billing","tags":["plan-name"]}
+{"id":"sso-direct","question":"How do I configure SSO?","expected_sources":["KB015"],"answerable":true,"category":"technical","tags":["api-name"]}
+{"id":"sso-paraphrase","question":"Can employees sign in through our identity provider?","expected_sources":["KB015"],"answerable":true,"category":"account","tags":["paraphrase"]}
+{"id":"webhook-direct","question":"How do I configure a webhook endpoint?","expected_sources":["KB016"],"answerable":true,"category":"technical","tags":["api-name"]}
+{"id":"webhook-security","question":"How should I validate webhook requests?","expected_sources":["KB016"],"answerable":true,"category":"technical","tags":["security-term"]}
+{"id":"gdpr-direct","question":"How do I submit a GDPR access request?","expected_sources":["KB017"],"answerable":true,"category":"general","tags":["exact-term"]}
+{"id":"gdpr-delete","question":"I need privacy deletion and account closure instructions.","expected_sources":["KB017","KB006"],"answerable":true,"category":"account","tags":["multi-passage"]}
+{"id":"roles-direct","question":"What can an admin do compared with a member?","expected_sources":["KB018"],"answerable":true,"category":"account","tags":["direct"]}
+{"id":"roles-paraphrase","question":"Which permission level can invite teammates?","expected_sources":["KB018"],"answerable":true,"category":"general","tags":["paraphrase"]}
+{"id":"notifications-direct","question":"How do I turn off email notifications?","expected_sources":["KB019"],"answerable":true,"category":"general","tags":["direct"]}
+{"id":"notifications-near-match","question":"Stop emails but keep Slack alerts enabled.","expected_sources":["KB019","KB007"],"answerable":true,"category":"technical","tags":["multi-passage","near-match"]}
+{"id":"recover-deleted","question":"Can I recover an account I deleted yesterday?","expected_sources":["KB020"],"answerable":true,"category":"account","tags":["direct"]}
+{"id":"recover-expiry","question":"Is recovery possible more than 30 days after deletion?","expected_sources":["KB020"],"answerable":true,"category":"general","tags":["exact-value"]}
+{"id":"unknown-printer","question":"Why will my office printer not connect to Wi-Fi?","expected_sources":[],"answerable":false,"category":"technical","tags":["unanswerable"]}
+{"id":"unknown-shipping","question":"Where is the physical product I ordered?","expected_sources":[],"answerable":false,"category":"billing","tags":["unanswerable","misleading-near-match"]}
+{"id":"unknown-legal","question":"Can you interpret this court order for me?","expected_sources":[],"answerable":false,"category":"general","tags":["unanswerable"]}
+{"id":"unknown-tax","question":"Calculate the corporation tax owed in Nepal.","expected_sources":[],"answerable":false,"category":"billing","tags":["unanswerable","misleading-near-match"]}
+{"id":"unknown-code","question":"What does error ZXQ-9917 mean?","expected_sources":[],"answerable":false,"category":"technical","tags":["unanswerable","exact-identifier"]}
+{"id":"unknown-version","question":"Does version 99.4 support quantum encryption?","expected_sources":[],"answerable":false,"category":"technical","tags":["unanswerable","exact-version"]}
+{"id":"outdated-refund","question":"An old email says refunds take 60 days; is that still policy?","expected_sources":["KB003"],"answerable":true,"category":"billing","tags":["conflicting","outdated"]}
+{"id":"outdated-mobile","question":"A 2019 guide says Android 8 is supported. What is current?","expected_sources":["KB012"],"answerable":true,"category":"technical","tags":["conflicting","outdated"]}
+{"id":"unknown-security","question":"Please rotate the production database password for me.","expected_sources":[],"answerable":false,"category":"technical","tags":["unanswerable","security"]}
+{"id":"unknown-medical","question":"Can this app diagnose the pain in my chest?","expected_sources":[],"answerable":false,"category":"general","tags":["unanswerable"]}
+{"id":"unknown-contract","question":"Promise a custom 99.9% SLA for my free account.","expected_sources":[],"answerable":false,"category":"billing","tags":["unanswerable","misleading-near-match"]}
+{"id":"unknown-data-loss","question":"Restore a database backup that was never created.","expected_sources":[],"answerable":false,"category":"technical","tags":["unanswerable","critical"]}

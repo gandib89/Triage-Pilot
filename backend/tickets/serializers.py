@@ -14,15 +14,21 @@ from rest_framework_simplejwt.state import token_backend
 from rest_framework_simplejwt.utils import get_md5_hash_password
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
-from .models import Ticket, DecisionLog, TicketMessage, UserProfile, TokenFamily, PasswordResetCode, DocumentChunk
+from .models import (
+    DecisionLog, DocumentChunk, PasswordResetCode, Ticket,
+    TicketMessage, TokenFamily, UserProfile,
+)
 from .otp import send_otp_email, send_password_reset_email
 from .knowledge_base import KB_ARTICLES
 
 
-def citation_details(sources):
+def citation_details(sources, snapshots=None):
     """Turn stored source IDs into evidence a reviewer can recognise."""
     values = sources if isinstance(sources, list) else [sources] if sources else []
     source_ids = [str(source) for source in values]
+    snapshots_by_id = {
+        snapshot.citation_id: snapshot for snapshot in (snapshots or [])
+    }
     static_articles = {article['id']: article for article in KB_ARTICLES}
     chunk_ids = [int(source[3:]) for source in source_ids
                  if source.startswith('DOC') and source[3:].isdigit()]
@@ -34,9 +40,22 @@ def citation_details(sources):
 
     details = []
     for source_id in source_ids:
+        snapshot = snapshots_by_id.get(source_id)
         article = static_articles.get(source_id)
         chunk = chunks.get(source_id)
-        if article:
+        if snapshot:
+            details.append({
+                'id': source_id,
+                'title': snapshot.title,
+                'excerpt': snapshot.excerpt,
+                'context': snapshot.context_excerpt,
+                'document_version': snapshot.document_version,
+                'location': ' · '.join(filter(None, [
+                    f'p. {snapshot.page}' if snapshot.page else '',
+                    snapshot.section,
+                ])) or 'Knowledge base article',
+            })
+        elif article:
             details.append({
                 'id': source_id,
                 'title': article['title'],
@@ -96,8 +115,7 @@ class TicketSerializer(serializers.ModelSerializer):
         """The customer-facing reply, once staff has approved or edited one.
         None for a rejected decision — nothing was sent to the customer."""
         decisions = [
-            item for item in obj.decisions.all()
-            if item.human_decision in ('approved', 'edited')
+            item for item in obj.decisions.all() if item.customer_reply
         ]
         decision = max(
             decisions,
@@ -107,9 +125,10 @@ class TicketSerializer(serializers.ModelSerializer):
         if not decision:
             return None
         return {
-            'reply': decision.edited_action or decision.proposed_action,
+            'reply': decision.customer_reply,
             'sources': decision.sources_used,
-            'source_details': citation_details(decision.sources_used),
+            'source_details': citation_details(
+                decision.sources_used, decision.citation_snapshots.all()),
             'decided_at': decision.decided_at,
         }
 
@@ -151,7 +170,7 @@ class DecisionLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = DecisionLog
         fields = ['id', 'ticket', 'agent_reasoning', 'proposed_action',
-                  'human_decision', 'sources_used', 'edited_action',
+                  'reply_drafted', 'human_decision', 'sources_used', 'edited_action',
                   'source_details',
                   'triage_error', 'triage_job_state', 'reviewed_by_username',
                   'decided_at', 'created_at']
@@ -164,7 +183,7 @@ class DecisionLogSerializer(serializers.ModelSerializer):
             return None
 
     def get_source_details(self, obj):
-        return citation_details(obj.sources_used)
+        return citation_details(obj.sources_used, obj.citation_snapshots.all())
 
 
 class DecisionLogDecideSerializer(serializers.Serializer):

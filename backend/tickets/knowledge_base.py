@@ -8,7 +8,8 @@ ingested yet, or when nothing in the index clears the similarity threshold.
 from typing import List, Dict
 from django.conf import settings
 
-from .rag import search_chunks
+from .rag import RetrievalResult, RetrievalUnavailable, search_chunks
+from .retrieval_text import lexical_terms
 
 
 # Mock knowledge base articles
@@ -306,7 +307,8 @@ Contact support immediately if you need help with account recovery.""",
 ]
 
 
-def search_knowledge_base(query: str, category: str = None, max_results: int = 3) -> List[Dict]:
+def search_knowledge_base(
+        query: str, category: str = None, max_results: int = 3) -> RetrievalResult:
     """
     Search the knowledge base for relevant material.
 
@@ -320,38 +322,42 @@ def search_knowledge_base(query: str, category: str = None, max_results: int = 3
         max_results: Maximum number of results to return
 
     Returns:
-        List of relevant KB entries with relevance scores
+        Explicit retrieval status plus relevant KB entries with scores.
     """
-    chunks = search_chunks(query, category=category, max_results=max_results)
-    if chunks:
-        return chunks
+    result = search_chunks(query, category=category, max_results=max_results)
+    if result.status == 'unavailable':
+        raise RetrievalUnavailable(result.detail or 'Knowledge retrieval is unavailable.')
+    if result.status == 'success':
+        return result
     if not settings.ALLOW_STATIC_KB_FALLBACK:
-        return []
-    return _search_static_articles(query, category, max_results)
+        return result
+    fallback = _search_static_articles(query, category, max_results)
+    return RetrievalResult(
+        status='success' if fallback else 'no_match', chunks=fallback)
 
 
 def _search_static_articles(query: str, category: str = None, max_results: int = 3) -> List[Dict]:
     """Keyword scoring over the hardcoded KB_ARTICLES fallback."""
-    query_words = set(query.lower().split())
+    query_words = lexical_terms(query)
     results = []
 
     for article in KB_ARTICLES:
-        # Skip if category doesn't match (when provided)
-        if category and article['category'] != category:
-            continue
-
         # Calculate relevance score based on tag matches
-        article_tags = set(article['tags'])
-        title_words = set(article['title'].lower().split())
+        article_tags = lexical_terms(' '.join(article['tags']))
+        title_words = lexical_terms(article['title'])
+        content_words = lexical_terms(article['content'])
 
         # Count matching words
         tag_matches = len(query_words.intersection(article_tags))
         title_matches = len(query_words.intersection(title_words))
-        content_matches = sum(
-            1 for word in query_words if word in article['content'].lower())
+        content_matches = len(query_words.intersection(content_words))
 
         # Weighted score
-        score = (tag_matches * 3) + (title_matches * 2) + (content_matches * 1)
+        score = (tag_matches * 3) + (title_matches * 2) + content_matches
+        if score == 0:
+            continue
+        if category and article['category'] == category:
+            score += 2
 
         if score > 0:
             results.append({

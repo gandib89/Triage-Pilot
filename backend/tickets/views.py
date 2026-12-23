@@ -194,7 +194,8 @@ class PasswordResetConfirmView(generics.GenericAPIView):
 
 
 class TicketViewSet(viewsets.ModelViewSet):
-    queryset = Ticket.objects.filter(deleted_at__isnull=True).prefetch_related('decisions')
+    queryset = Ticket.objects.filter(deleted_at__isnull=True).prefetch_related(
+        'decisions__citation_snapshots')
     serializer_class = TicketSerializer
     permission_classes = [IsAuthenticated]
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
@@ -361,7 +362,7 @@ class TicketViewSet(viewsets.ModelViewSet):
 class DecisionLogViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = DecisionLog.objects.select_related(
         'ticket', 'reviewed_by', 'triage_job').filter(ticket__deleted_at__isnull=True).prefetch_related(
-            'ticket__decisions')
+            'citation_snapshots', 'ticket__decisions__citation_snapshots')
     serializer_class = DecisionLogSerializer
     permission_classes = [IsSupportStaff]
 
@@ -393,6 +394,16 @@ class DecisionLogViewSet(viewsets.ReadOnlyModelViewSet):
                 raise Conflict('This decision has already been reviewed.')
             if decision_log.triage_error or not decision_log.proposed_action:
                 raise Conflict('Triage must finish successfully before a decision can be recorded.')
+            if not decision_log.reply_drafted:
+                if decision == 'approved':
+                    raise Conflict(
+                        'There is no drafted reply to approve. Choose Edit and '
+                        'write the reply to the customer, or reject.')
+                if (decision == 'edited'
+                        and serializer.validated_data['edited_action'].strip()
+                        == decision_log.proposed_action.strip()):
+                    raise Conflict(
+                        'That is the internal note. Write your own reply to the customer.')
 
             decision_log.human_decision = decision
             decision_log.edited_action = (
